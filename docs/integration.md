@@ -8,6 +8,13 @@ examples instead — see [hardware.md](hardware.md).
 
 ## Ownership Boundary
 
+Use one maintained driver across products. For example, reproduce a bad
+CRC on one word with a fixed reply in the driver tests. Correct shared
+validation here, then replay that reply through each firmware adapter.
+Check that a failed sample cannot replace the last valid measurement as
+fresh. When embedding sources, keep the exact upstream revision, license
+and any patches with the copy. Refresh it explicitly on upgrade.
+
 ```text
 Application I2C task
     -> your private SHT3x adapter
