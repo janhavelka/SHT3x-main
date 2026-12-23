@@ -137,6 +137,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.8.0] - 2026-08-05
 
 ### Added
+
 - Added caller-selected nearest or scaled-truncating milli-unit conversion
   while retaining nearest rounding as the default API behavior.
 - Added a bounded configurable single-shot measurement safety margin. The
@@ -157,6 +158,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prompt/report/HIL scratch output, and weakened strict-Doxygen settings.
 
 ### Changed
+
 - Updated the exact-pinned Arduino build platform to pioarduino
   `platform-espressif32` `55.03.311` (Arduino-ESP32 `3.3.11`, ESP-IDF `5.5.5`)
   and raised the CI PlatformIO Core pin to the platform's required `6.1.19`.
@@ -177,6 +179,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   support instead of maintaining duplicate structures and field-copy glue.
 
 ### Fixed
+
 - Prevented overlong input from being split into executable fragments and
   prevented stale/foreign/malformed results, owner-token wedges, implicit
   cancellation, and zero-budget/cancel transfer drift in both CLIs.
@@ -191,6 +194,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   graph generation is available in the validation environment.
 
 ### Removed
+
 - Removed obsolete example adapters/facades, dead scanner/string/timing helpers,
   superseded asynchronous stress state, redundant test setup, and an unused
   exported CLI device accessor.
@@ -198,7 +202,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run artifacts, stale generated backups, and obsolete package/ignore/CI
   configuration after retaining durable contracts and evidence fingerprints.
 
-### Validation
+**Validation**
+
 - Native tests pass 118/118; ESP32-S3 and ESP32-S2 Arduino examples build with
   pioarduino `55.03.311`; repository guards, HIL parser tests, strict Doxygen,
   warning/portability analysis, release-package inspection, and exact-branch
@@ -460,24 +465,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.3.1] - 2026-02-22
 
-### Added
-- `isPeriodicActive()` inline accessor for checking periodic mode state without I2C
-- `notReadyCount()` accessor for diagnostic "not-ready" response counter during periodic fetch
-
-### Fixed
-- `generalCallReset()` now sets `_lastCommandValid` so subsequent commands respect tIDLE spacing
-- `tick()` returns early when driver is OFFLINE, preventing I2C bus thrashing (recovery is manual via `recover()`)
-- `_stopPeriodicInternal()` updates driver state immediately after BREAK is accepted, before the processing delay, preventing state inconsistency if `_waitMs()` fails
-- `interfaceReset()` now records command timing after bus reset callback, ensuring next command respects tIDLE
-- `begin()` sends best-effort BREAK + soft reset before probe to recover sensor stuck in periodic mode from a previous session (MCU reboot without sensor power cycle)
-- `_crc8()` null-pointer and zero-length guard added for defensive safety
-
-### Includes earlier development work
-
 These changes were included in this published release; their earlier numbered
 notes did not correspond to separate published GitHub releases.
 
-#### Added
+### Added
+
+- `isPeriodicActive()` inline accessor for checking periodic mode state without I2C
+- `notReadyCount()` accessor for diagnostic "not-ready" response counter during periodic fetch
+
+**Earlier development work**
 
 - resetToDefaults() and resetAndRestore() APIs with RAM-only settings restore
 - Cached settings tracking for mode/repeatability/periodic rate/heater/alert limits
@@ -511,7 +507,7 @@ notes did not correspond to separate published GitHub releases.
 - Comprehensive Doxygen documentation in public headers
 - MIT License
 
-#### Changed
+### Changed
 
 - Wire adapters no longer mutate global Wire timeout/clock in callbacks
 - ART mode restarts when repeatability/periodic rate changes
@@ -525,7 +521,16 @@ notes did not correspond to separate published GitHub releases.
 - Interface reset clears pending measurement state
 - Transport callback contract documented with explicit error semantics
 
-#### Fixed
+### Fixed
+
+- `generalCallReset()` now sets `_lastCommandValid` so subsequent commands respect tIDLE spacing
+- `tick()` returns early when driver is OFFLINE, preventing I2C bus thrashing (recovery is manual via `recover()`)
+- `_stopPeriodicInternal()` updates driver state immediately after BREAK is accepted, before the processing delay, preventing state inconsistency if `_waitMs()` fails
+- `interfaceReset()` now records command timing after bus reset callback, ensuring next command respects tIDLE
+- `begin()` sends best-effort BREAK + soft reset before probe to recover sensor stuck in periodic mode from a previous session (MCU reboot without sensor power cycle)
+- `_crc8()` null-pointer and zero-length guard added for defensive safety
+
+**Earlier development work**
 
 - Wire 0-byte reads treated as ambiguous errors with guardrails
 - Combined write+read is rejected for SHT3x protocol reads (tIDLE enforced)
