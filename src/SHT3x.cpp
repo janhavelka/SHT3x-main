@@ -61,8 +61,8 @@ static constexpr AlertDefaultVector ALERT_APP_NOTE_DEFAULTS[] = {
 
 class ScopedOfflineI2cAllowance {
 public:
-  explicit ScopedOfflineI2cAllowance(bool& flag, bool allow) : _flag(flag), _old(flag) {
-    _flag = allow;
+  explicit ScopedOfflineI2cAllowance(bool& flag) : _flag(flag), _old(flag) {
+    _flag = true;
   }
 
   ~ScopedOfflineI2cAllowance() {
@@ -91,11 +91,6 @@ static uint32_t saturatingAddU32(uint32_t a, uint32_t b) {
     return maxU32;
   }
   return static_cast<uint32_t>(a + b);
-}
-
-static CachedSettings defaultCachedSettings() {
-  CachedSettings settings;
-  return settings;
 }
 
 static bool isCloseAlertDefault(float value, float expected) {
@@ -259,10 +254,6 @@ Status SHT3x::bind(const Config& config) {
     return Status::Error(Err::INVALID_CONFIG, "Timing callbacks not set");
   }
 
-  _config = Config{};
-  _initialized = false;
-  _driverState = DriverState::UNINIT;
-
   _lastOkMs = 0;
   _lastErrorMs = 0;
   _lastBusActivityMs = 0;
@@ -277,43 +268,21 @@ Status SHT3x::bind(const Config& config) {
   _totalInferredNotReady = 0;
   _allowOfflineI2c = false;
 
-  _measurementRequested = false;
-  _measurementReady = false;
-  _hasSample = false;
-  _measurementPhase = JobPhase::IDLE;
-  _jobType = JobType::NONE;
-  _jobRequestId = 0;
+  // A passive binding starts locally idle, regardless of the requested mode.
+  _config = candidate;
+  _clearJobState();
+  _setSafeBaseline();
   _nextJobId = 1;
-  _jobDeadlineMs = 0;
-  _jobHasDeadline = false;
-  _jobEffect = JobEffect::NONE;
-  _jobWakeMs = 0;
-  _lastMeasurementStatus = initialMeasurementStatus();
-  _measurementReadyMs = 0;
-  _periodicStartMs = 0;
-  _lastFetchMs = 0;
-  _lastFetchValid = false;
-  _periodMs = 0;
-  _sampleTimestampMs = 0;
-  _missedSamples = 0;
-  _missedRemainderMs = 0;
-  _notReadyStartMs = 0;
-  _notReadyStartValid = false;
-  _notReadyCount = 0;
   _lastRecoverMs = 0;
   _lastRecoverValid = false;
   _rawSample = RawSample{};
   _compSample = CompensatedSample{};
-  _mode = Mode::SINGLE_SHOT;
-  _periodicActive = false;
   _hardwareStateValid = false;
   _lastCommandUs = 0;
   _lastCommandMs = 0;
   _lastCommandValid = false;
-  _cachedSettings = defaultCachedSettings();
-  _hasCachedSettings = false;
+  _cachedSettings = CachedSettings{};
 
-  _config = candidate;
   if (_config.offlineThreshold == 0) {
     _config.offlineThreshold = 1;
   }
@@ -321,9 +290,6 @@ Status SHT3x::bind(const Config& config) {
     _config.commandDelayMs = MIN_COMMAND_DELAY_MS;
   }
 
-  // Passive binding cannot claim or create a periodic/ART hardware state.
-  _config.mode = Mode::SINGLE_SHOT;
-  _mode = Mode::SINGLE_SHOT;
   _initialized = true;
   _driverState = DriverState::READY;
   _syncCacheFromConfig();
@@ -352,14 +318,6 @@ Status SHT3x::begin(const Config& config) {
   const Status resetStatus = _writeCommand(cmd::CMD_SOFT_RESET, false);
   const Status resetWait = _waitMs(RESET_DELAY_MS);
   const bool resetEstablished = resetStatus.ok() && resetWait.ok();
-  const bool acquisitionStopped = breakEstablished || resetEstablished;
-
-  Status reconciliationFailure = resetStatus;
-  if (resetStatus.ok() && !resetWait.ok()) {
-    reconciliationFailure = resetWait;
-  } else if (resetStatus.ok() && resetWait.ok()) {
-    reconciliationFailure = breakStatus.ok() ? breakWait : breakStatus;
-  }
 
   uint16_t statusRaw = 0;
   st = _readStatusRaw(statusRaw, false);
@@ -373,30 +331,22 @@ Status SHT3x::begin(const Config& config) {
     end();
     return st;
   }
-  if (!acquisitionStopped) {
+  if (!breakEstablished && !resetEstablished) {
     end();
-    return reconciliationFailure;
+    return resetStatus.ok() ? resetWait : resetStatus;
   }
 
-  _mode = requestedMode;
-  _config.mode = requestedMode;
-  if (_mode == Mode::PERIODIC) {
-    st = _enterPeriodic(_config.periodicRate, _config.repeatability, false);
-    if (!st.ok()) {
-      end();
-      return st;
-    }
-  } else if (_mode == Mode::ART) {
-    st = _enterPeriodic(_config.periodicRate, _config.repeatability, true);
+  if (requestedMode == Mode::PERIODIC || requestedMode == Mode::ART) {
+    st = _enterPeriodic(_config.periodicRate, _config.repeatability,
+                        requestedMode == Mode::ART);
     if (!st.ok()) {
       end();
       return st;
     }
   }
 
-  _hardwareStateValid = acquisitionStopped;
+  _hardwareStateValid = true;
   _syncCacheFromConfig();
-  _hasCachedSettings = true;
 
   return Status::Ok();
 }
@@ -414,7 +364,7 @@ Status SHT3x::pollJob(uint32_t nowMs, uint8_t maxInstructions, PollJobResult& re
     return result.status;
   }
   if (!_jobActive()) {
-    result.status = _measurementReady ? Status::Ok() : measurementStatus();
+    result.status = measurementStatus();
     return result.status;
   }
 
@@ -542,11 +492,9 @@ Status SHT3x::pollJob(uint32_t nowMs, uint8_t maxInstructions, PollJobResult& re
     return recordProgress("Poll budget exhausted");
   }
 
-  auto commandDelayOpen = [this]() -> bool { return _commandDelayElapsed(); };
-
   switch (_measurementPhase) {
     case JobPhase::ENSURE_BREAK_COMMAND: {
-      if (!commandDelayOpen()) {
+      if (!_commandDelayElapsed()) {
         return recordProgress("Command delay pending");
       }
       Status st = _writeCommandNoDelay(cmd::CMD_BREAK, true, false);
@@ -571,7 +519,7 @@ Status SHT3x::pollJob(uint32_t nowMs, uint8_t maxInstructions, PollJobResult& re
       return recordProgress("Soft reset pending");
 
     case JobPhase::ENSURE_RESET_COMMAND: {
-      if (!commandDelayOpen()) {
+      if (!_commandDelayElapsed()) {
         return recordProgress("Command delay pending");
       }
       Status st = _writeCommandNoDelay(cmd::CMD_SOFT_RESET, true, false);
@@ -597,7 +545,7 @@ Status SHT3x::pollJob(uint32_t nowMs, uint8_t maxInstructions, PollJobResult& re
       return recordProgress("Status verification pending");
 
     case JobPhase::ENSURE_STATUS_COMMAND: {
-      if (!commandDelayOpen()) {
+      if (!_commandDelayElapsed()) {
         return recordProgress("Command delay pending");
       }
       Status st = _writeCommandNoDelay(cmd::CMD_READ_STATUS, true, false);
@@ -610,7 +558,7 @@ Status SHT3x::pollJob(uint32_t nowMs, uint8_t maxInstructions, PollJobResult& re
     }
 
     case JobPhase::ENSURE_STATUS_READ: {
-      if (!commandDelayOpen()) {
+      if (!_commandDelayElapsed()) {
         return recordProgress("Command delay pending");
       }
       uint8_t buf[cmd::STATUS_DATA_LEN] = {};
@@ -637,7 +585,7 @@ Status SHT3x::pollJob(uint32_t nowMs, uint8_t maxInstructions, PollJobResult& re
     }
 
     case JobPhase::SINGLE_SHOT_COMMAND: {
-      if (!commandDelayOpen()) {
+      if (!_commandDelayElapsed()) {
         return recordProgress("Command delay pending");
       }
       if (_periodicActive) {
@@ -675,7 +623,7 @@ Status SHT3x::pollJob(uint32_t nowMs, uint8_t maxInstructions, PollJobResult& re
       if (!_timeElapsed(nowMs, _measurementReadyMs)) {
         return recordProgress("Periodic fetch pending");
       }
-      if (!commandDelayOpen()) {
+      if (!_commandDelayElapsed()) {
         return recordProgress("Command delay pending");
       }
       {
@@ -698,16 +646,13 @@ Status SHT3x::pollJob(uint32_t nowMs, uint8_t maxInstructions, PollJobResult& re
                                          "Invalid poll job phase"));
   }
 
-  if (result.instructionsUsed >= maxInstructions) {
-    return recordProgress("Poll budget exhausted");
-  }
-  if (!commandDelayOpen()) {
+  if (!_commandDelayElapsed()) {
     return recordProgress("Command delay pending");
   }
 
   if (_measurementPhase == JobPhase::SINGLE_SHOT_READ) {
     RawSample sample;
-    Status st = _readMeasurementRawNoDelay(sample, true, false);
+    Status st = _readMeasurementRawNoDelay(sample, false);
     result.instructionsUsed++;
     if (!st.ok()) {
       return recordFailure(st);
@@ -717,7 +662,7 @@ Status SHT3x::pollJob(uint32_t nowMs, uint8_t maxInstructions, PollJobResult& re
   }
 
   RawSample sample;
-  Status st = _readMeasurementRawNoDelay(sample, true, true);
+  Status st = _readMeasurementRawNoDelay(sample, true);
   result.instructionsUsed++;
   const uint32_t readCompletedMs = _nowMs(_config);
   if (!st.ok()) {
@@ -760,27 +705,7 @@ Status SHT3x::pollJob(uint32_t nowMs, uint8_t maxInstructions, PollJobResult& re
 
 void SHT3x::end() {
   _clearJobState();
-  _measurementRequested = false;
-  _measurementReady = false;
-  _hasSample = false;
-  _measurementPhase = JobPhase::IDLE;
-  _lastMeasurementStatus = initialMeasurementStatus();
-  _measurementReadyMs = 0;
-  _periodicActive = false;
-  // _periodicActive and _mode describe the same fact and are written together
-  // everywhere else; clearing only the flag here was the one reachable skew.
-  _mode = Mode::SINGLE_SHOT;
-  _config.mode = Mode::SINGLE_SHOT;
-  _periodicStartMs = 0;
-  _lastFetchMs = 0;
-  _lastFetchValid = false;
-  _periodMs = 0;
-  _sampleTimestampMs = 0;
-  _missedSamples = 0;
-  _missedRemainderMs = 0;
-  _notReadyStartMs = 0;
-  _notReadyStartValid = false;
-  _notReadyCount = 0;
+  _setSafeBaseline();
   _lastRecoverMs = 0;
   _lastRecoverValid = false;
   _initialized = false;
@@ -1143,15 +1068,7 @@ Status SHT3x::setMode(Mode mode) {
   }
 
   if (mode == Mode::SINGLE_SHOT) {
-    Status st = stopPeriodic();
-    if (!st.ok()) {
-      return st;
-    }
-    _mode = Mode::SINGLE_SHOT;
-    _config.mode = Mode::SINGLE_SHOT;
-    _cachedSettings.mode = Mode::SINGLE_SHOT;
-    _hasCachedSettings = true;
-    return Status::Ok();
+    return stopPeriodic();
   }
 
   if (mode == Mode::PERIODIC) {
@@ -1288,12 +1205,7 @@ Status SHT3x::setRepeatability(Repeatability rep) {
   }
 
   if (_mode == Mode::PERIODIC) {
-    Status st = startPeriodic(_config.periodicRate, rep);
-    if (st.ok()) {
-      _cachedSettings.repeatability = rep;
-      _hasCachedSettings = true;
-    }
-    return st;
+    return startPeriodic(_config.periodicRate, rep);
   }
   // ART and SINGLE_SHOT both apply the setting locally with zero I2C: ART's
   // fixed vendor command encodes no repeatability, and single-shot picks its
@@ -1349,12 +1261,7 @@ Status SHT3x::setPeriodicRate(PeriodicRate rate) {
   }
 
   if (_mode == Mode::PERIODIC) {
-    Status st = startPeriodic(rate, _config.repeatability);
-    if (st.ok()) {
-      _cachedSettings.periodicRate = rate;
-      _hasCachedSettings = true;
-    }
-    return st;
+    return startPeriodic(rate, _config.repeatability);
   }
   // ART and SINGLE_SHOT both apply the setting locally with zero I2C: ART runs
   // at its fixed vendor cadence, and single-shot has no periodic rate.
@@ -1499,7 +1406,7 @@ Status SHT3x::readStatusWithModeRestore(StatusReadSnapshot& out) {
   }
 
   {
-    ScopedOfflineI2cAllowance allowOfflineI2c(_allowOfflineI2c, true);
+    ScopedOfflineI2cAllowance allowOfflineI2c(_allowOfflineI2c);
     const Status stRestore = _enterPeriodic(initialRate, initialRepeatability,
                                             initialMode == Mode::ART);
     out.restoreStatus = stRestore;
@@ -1590,7 +1497,7 @@ Status SHT3x::softReset() {
   }
 
   const bool startedOffline = (_driverState == DriverState::OFFLINE);
-  ScopedOfflineI2cAllowance allowOfflineI2c(_allowOfflineI2c, true);
+  ScopedOfflineI2cAllowance allowOfflineI2c(_allowOfflineI2c);
   Status result = [&]() -> Status {
     Status st = _writeCommand(cmd::CMD_SOFT_RESET, true);
     if (!st.ok()) {
@@ -1603,24 +1510,7 @@ Status SHT3x::softReset() {
       return st;
     }
 
-    _measurementRequested = false;
-    _measurementReady = false;
-    _hasSample = false;
-    _measurementPhase = JobPhase::IDLE;
-    _lastMeasurementStatus = initialMeasurementStatus();
-    _mode = Mode::SINGLE_SHOT;
-    _config.mode = Mode::SINGLE_SHOT;
-    _periodicActive = false;
-    _periodicStartMs = 0;
-    _lastFetchMs = 0;
-    _lastFetchValid = false;
-    _periodMs = 0;
-    _sampleTimestampMs = 0;
-    _missedSamples = 0;
-    _missedRemainderMs = 0;
-    _notReadyStartMs = 0;
-    _notReadyStartValid = false;
-    _notReadyCount = 0;
+    _setSafeBaseline();
     _hardwareStateValid = true;
 
     return Status::Ok();
@@ -1685,7 +1575,7 @@ Status SHT3x::generalCallReset() {
     return Status::Error(Err::INVALID_CONFIG, "General call reset disabled");
   }
 
-  ScopedOfflineI2cAllowance allowOfflineI2c(_allowOfflineI2c, true);
+  ScopedOfflineI2cAllowance allowOfflineI2c(_allowOfflineI2c);
   Status st = _ensureCommandDelay();
   if (!st.ok()) {
     return st;
@@ -1823,7 +1713,7 @@ Status SHT3x::writeAlertLimitRaw(AlertLimitKind kind, uint16_t value) {
     return Status::Error(Err::INVALID_PARAM, "Invalid alert limit kind");
   }
 
-  Status st = _writeCommandWithData(command, value, true, false);
+  Status st = _writeCommandWithData(command, value, false);
   if (!st.ok()) {
     return st;
   }
@@ -2088,9 +1978,15 @@ uint32_t SHT3x::_periodicRetryMs(uint32_t nowMs) const {
 }
 
 void SHT3x::_setSafeBaseline() {
+  _clearAcquisition();
+  _hasSample = false;
+  _sampleTimestampMs = 0;
+}
+
+// Stopping acquisition keeps the last captured sample available to cached getters.
+void SHT3x::_clearAcquisition() {
   _measurementRequested = false;
   _measurementReady = false;
-  _hasSample = false;
   _measurementPhase = JobPhase::IDLE;
   _lastMeasurementStatus = initialMeasurementStatus();
   _measurementReadyMs = 0;
@@ -2099,7 +1995,6 @@ void SHT3x::_setSafeBaseline() {
   _lastFetchMs = 0;
   _lastFetchValid = false;
   _periodMs = 0;
-  _sampleTimestampMs = 0;
   _missedSamples = 0;
   _missedRemainderMs = 0;
   _notReadyStartMs = 0;
@@ -2117,7 +2012,7 @@ void SHT3x::_setDefaultsToConfigAndCache() {
   _config.mode = defaults.mode;
   _mode = defaults.mode;
 
-  _cachedSettings = defaultCachedSettings();
+  _cachedSettings = CachedSettings{};
   _hasCachedSettings = true;
 }
 
@@ -2179,7 +2074,7 @@ Status SHT3x::_admitRecoveryAttempt() {
 
 Status SHT3x::_performRecoveryLadder() {
   const bool startedOffline = (_driverState == DriverState::OFFLINE);
-  ScopedOfflineI2cAllowance allowOfflineI2c(_allowOfflineI2c, true);
+  ScopedOfflineI2cAllowance allowOfflineI2c(_allowOfflineI2c);
   Status result = [&]() -> Status {
     auto probeTracked = [this]() -> Status {
       uint16_t statusRaw = 0;
@@ -2377,26 +2272,7 @@ Status SHT3x::_i2cWriteRawAddrTracked(uint8_t addr, const uint8_t* buf, size_t l
 
 Status SHT3x::_i2cWriteReadTracked(const uint8_t* txBuf, size_t txLen,
                                    uint8_t* rxBuf, size_t rxLen,
-                                   bool logicalComplete) {
-  if ((txLen > 0 && txBuf == nullptr) || (rxLen > 0 && rxBuf == nullptr)) {
-    return Status::Error(Err::INVALID_PARAM, "Invalid I2C buffer");
-  }
-  const Status admission = _admitTrackedI2c();
-  if (!admission.ok()) {
-    return admission;
-  }
-
-  Status st = _i2cWriteReadRaw(txBuf, txLen, rxBuf, rxLen);
-  if (isPreflightRejection(st.code)) {
-    return st;
-  }
-  return _updateHealth(st, logicalComplete);
-}
-
-Status SHT3x::_i2cWriteReadTrackedAllowNoData(const uint8_t* txBuf, size_t txLen,
-                                              uint8_t* rxBuf, size_t rxLen,
-                                              bool allowNoData,
-                                              bool logicalComplete) {
+                                   bool allowNoData, bool logicalComplete) {
   if ((txLen > 0 && txBuf == nullptr) || (rxLen > 0 && rxBuf == nullptr)) {
     return Status::Error(Err::INVALID_PARAM, "Invalid I2C buffer");
   }
@@ -2457,12 +2333,11 @@ Status SHT3x::_writeCommand(uint16_t command, bool tracked, bool logicalComplete
 Status SHT3x::_writeCommandNoDelay(uint16_t command, bool tracked,
                                    bool logicalComplete) {
   uint8_t buf[2] = {static_cast<uint8_t>(command >> 8), static_cast<uint8_t>(command & 0xFF)};
-  Status st = tracked ? _i2cWriteTracked(buf, sizeof(buf), logicalComplete)
-                      : _i2cWriteRaw(buf, sizeof(buf));
-  return st;
+  return tracked ? _i2cWriteTracked(buf, sizeof(buf), logicalComplete)
+                 : _i2cWriteRaw(buf, sizeof(buf));
 }
 
-Status SHT3x::_writeCommandWithData(uint16_t command, uint16_t data, bool tracked,
+Status SHT3x::_writeCommandWithData(uint16_t command, uint16_t data,
                                     bool logicalComplete) {
   Status st = _ensureCommandDelay();
   if (!st.ok()) {
@@ -2476,9 +2351,7 @@ Status SHT3x::_writeCommandWithData(uint16_t command, uint16_t data, bool tracke
   payload[3] = static_cast<uint8_t>(data & 0xFF);
   payload[4] = _crc8(&payload[2], 2);
 
-  st = tracked ? _i2cWriteTracked(payload, sizeof(payload), logicalComplete)
-               : _i2cWriteRaw(payload, sizeof(payload));
-  return st;
+  return _i2cWriteTracked(payload, sizeof(payload), logicalComplete);
 }
 
 Status SHT3x::_readAfterCommand(uint8_t* buf, size_t len, bool tracked,
@@ -2502,10 +2375,7 @@ Status SHT3x::_readOnly(uint8_t* buf, size_t len, bool tracked,
   }
 
   if (tracked) {
-    return allowNoData
-        ? _i2cWriteReadTrackedAllowNoData(nullptr, 0, buf, len, true,
-                                          logicalComplete)
-        : _i2cWriteReadTracked(nullptr, 0, buf, len, logicalComplete);
+    return _i2cWriteReadTracked(nullptr, 0, buf, len, allowNoData, logicalComplete);
   }
   return _i2cWriteReadRaw(nullptr, 0, buf, len);
 }
@@ -2706,9 +2576,9 @@ Status SHT3x::_readStatusRaw(uint16_t& raw, bool tracked,
   return Status::Ok();
 }
 
-Status SHT3x::_readMeasurementRawNoDelay(RawSample& out, bool tracked, bool allowNoData) {
+Status SHT3x::_readMeasurementRawNoDelay(RawSample& out, bool allowNoData) {
   uint8_t buf[cmd::MEASUREMENT_DATA_LEN] = {};
-  Status st = _readOnly(buf, sizeof(buf), tracked, allowNoData, false);
+  Status st = _readOnly(buf, sizeof(buf), true, allowNoData, false);
   if (!st.ok()) {
     return st;
   }
@@ -2716,22 +2586,19 @@ Status SHT3x::_readMeasurementRawNoDelay(RawSample& out, bool tracked, bool allo
   if (_crc8(&buf[0], 2) != buf[2]) {
     const Status failure = Status::Error(Err::CRC_MISMATCH,
                                          "CRC mismatch (temperature)");
-    _recordProtocolFailure(failure, tracked);
+    _recordProtocolFailure(failure, true);
     return failure;
   }
   if (_crc8(&buf[3], 2) != buf[5]) {
     const Status failure = Status::Error(Err::CRC_MISMATCH,
                                          "CRC mismatch (humidity)");
-    _recordProtocolFailure(failure, tracked);
+    _recordProtocolFailure(failure, true);
     return failure;
   }
 
   out.rawTemperature = static_cast<uint16_t>((buf[0] << 8) | buf[1]);
   out.rawHumidity = static_cast<uint16_t>((buf[3] << 8) | buf[4]);
-  if (tracked) {
-    (void)_completeLogicalOperation(Status::Ok());
-  }
-  return Status::Ok();
+  return _completeLogicalOperation(Status::Ok());
 }
 
 Status SHT3x::_enterPeriodic(PeriodicRate rate, Repeatability rep, bool art) {
@@ -2793,22 +2660,7 @@ Status SHT3x::_stopPeriodicInternal(bool* breakAttempted) {
     *breakAttempted = false;
   }
   if (!_periodicActive) {
-    _measurementRequested = false;
-    _measurementReady = false;
-    _measurementPhase = JobPhase::IDLE;
-    _lastMeasurementStatus = initialMeasurementStatus();
-    _measurementReadyMs = 0;
-    _mode = Mode::SINGLE_SHOT;
-    _config.mode = Mode::SINGLE_SHOT;
-    _periodicStartMs = 0;
-    _lastFetchMs = 0;
-    _lastFetchValid = false;
-    _periodMs = 0;
-    _notReadyStartMs = 0;
-    _notReadyStartValid = false;
-    _notReadyCount = 0;
-    _missedSamples = 0;
-    _missedRemainderMs = 0;
+    _clearAcquisition();
     return Status::Ok();
   }
 
@@ -2821,27 +2673,8 @@ Status SHT3x::_stopPeriodicInternal(bool* breakAttempted) {
     return st;
   }
 
-  // BREAK was accepted by the sensor — periodic mode is now stopped.
-  // Update driver state immediately, before the processing delay,
-  // so that state remains consistent even if _waitMs() fails.
-  _measurementRequested = false;
-  _measurementReady = false;
-  _measurementPhase = JobPhase::IDLE;
-  _lastMeasurementStatus = initialMeasurementStatus();
-  _measurementReadyMs = 0;
-  _periodicActive = false;
-  _mode = Mode::SINGLE_SHOT;
-  _config.mode = Mode::SINGLE_SHOT;
-  _periodicStartMs = 0;
-  _lastFetchMs = 0;
-  _lastFetchValid = false;
-  _periodMs = 0;
-  _notReadyStartMs = 0;
-  _notReadyStartValid = false;
-  _notReadyCount = 0;
-  _missedSamples = 0;
-  _missedRemainderMs = 0;
-
+  // An accepted Break stops acquisition even if the settle wait fails.
+  _clearAcquisition();
   st = _waitMs(BREAK_DELAY_MS);
   if (!st.ok()) {
     _hardwareStateValid = false;

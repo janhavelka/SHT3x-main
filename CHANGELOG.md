@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Simplified acquisition cleanup and transport tracking without changing the
+  public API. Stopping acquisition preserves the cached sample, while a
+  successful reset clears it.
 - Updated the Arduino quick start to reuse the example adapter and report
   failed requests and reads without leaving sampling stuck.
 - Clarified status and recovery behavior, callback budgets, hardware evidence

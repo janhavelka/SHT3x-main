@@ -27,9 +27,6 @@ uint32_t gMicrosStep = 0;
 using namespace SHT3x;
 using SHT3xDevice = SHT3x::SHT3x;
 
-static uint32_t stubNowMs(void*);
-static uint32_t stubNowUs(void*);
-static void stubYield(void*);
 static void installTimingHooks(SHT3xDevice& device);
 
 struct AlertAppNoteVector {
@@ -648,14 +645,10 @@ static Status countWriteRead(uint8_t addr, const uint8_t* txData, size_t txLen,
 
 struct CommandCaptureTransport {
   uint32_t nowMs = 0;
-  uint16_t statusRaw = 0;
-  Status writeStatus = Status::Ok();
   Status writeReadStatus = Status::Ok();
   uint8_t lastWrite[8] = {};
   size_t lastWriteLen = 0;
-  uint8_t lastReadTx[8] = {};
   size_t lastReadTxLen = 0;
-  uint8_t lastReadRx[8] = {};
   size_t lastReadLen = 0;
 };
 
@@ -668,25 +661,21 @@ static Status captureWrite(uint8_t addr, const uint8_t* data, size_t len,
   for (size_t i = 0; i < ctx->lastWriteLen; ++i) {
     ctx->lastWrite[i] = data[i];
   }
-  return ctx->writeStatus;
+  return Status::Ok();
 }
 
-static Status captureWriteRead(uint8_t addr, const uint8_t* txData, size_t txLen,
+static Status captureWriteRead(uint8_t addr, const uint8_t*, size_t txLen,
                                uint8_t* rxData, size_t rxLen, uint32_t timeoutMs,
                                void* user) {
   (void)addr;
   (void)timeoutMs;
   auto* ctx = static_cast<CommandCaptureTransport*>(user);
-  ctx->lastReadTxLen = (txLen > sizeof(ctx->lastReadTx)) ? sizeof(ctx->lastReadTx) : txLen;
-  for (size_t i = 0; i < ctx->lastReadTxLen; ++i) {
-    ctx->lastReadTx[i] = txData[i];
-  }
-  ctx->lastReadLen = (rxLen > sizeof(ctx->lastReadRx)) ? sizeof(ctx->lastReadRx) : rxLen;
+  ctx->lastReadTxLen = txLen;
+  ctx->lastReadLen = rxLen;
   Status st = ctx->writeReadStatus;
   if (st.ok() && rxData != nullptr) {
     for (size_t i = 0; i < ctx->lastReadLen; ++i) {
       rxData[i] = static_cast<uint8_t>(0xA0U + static_cast<uint8_t>(i));
-      ctx->lastReadRx[i] = rxData[i];
     }
     if (ctx->lastReadLen == 3) {
       const bool statusRead =
@@ -694,18 +683,13 @@ static Status captureWriteRead(uint8_t addr, const uint8_t* txData, size_t txLen
           static_cast<uint16_t>((static_cast<uint16_t>(ctx->lastWrite[0]) << 8) |
                                 ctx->lastWrite[1]) == cmd::CMD_READ_STATUS;
       if (statusRead) {
-        rxData[0] = static_cast<uint8_t>(ctx->statusRaw >> 8);
-        rxData[1] = static_cast<uint8_t>(ctx->statusRaw & 0xFF);
-        ctx->lastReadRx[0] = rxData[0];
-        ctx->lastReadRx[1] = rxData[1];
+        rxData[0] = 0;
+        rxData[1] = 0;
       }
       rxData[2] = SHT3xDevice::_crc8(&rxData[0], 2);
-      ctx->lastReadRx[2] = rxData[2];
     } else if (ctx->lastReadLen == 6) {
       rxData[2] = SHT3xDevice::_crc8(&rxData[0], 2);
       rxData[5] = SHT3xDevice::_crc8(&rxData[3], 2);
-      ctx->lastReadRx[2] = rxData[2];
-      ctx->lastReadRx[5] = rxData[5];
     }
   }
   return st;
@@ -922,14 +906,12 @@ struct PreciseTimingTransport {
   uint16_t rawTemperature = 0;
   uint16_t rawHumidity = 0;
   uint16_t statusRaw = 0;
-  bool corruptTemperatureCrc = false;
   bool corruptHumidityCrc = false;
   bool corruptStatusCrc = false;
 };
 
 static Status preciseTimingWrite(uint8_t addr, const uint8_t* data, size_t len,
                                  uint32_t timeoutMs, void* user) {
-  (void)addr;
   auto* ctx = static_cast<PreciseTimingTransport*>(user);
   ++ctx->writes;
   ctx->lastAddress = addr;
@@ -969,9 +951,6 @@ static Status preciseTimingRead(uint8_t addr, const uint8_t* txData, size_t txLe
     rxData[3] = static_cast<uint8_t>(ctx->rawHumidity >> 8);
     rxData[4] = static_cast<uint8_t>(ctx->rawHumidity & 0xFF);
     rxData[5] = SHT3xDevice::_crc8(&rxData[3], 2);
-    if (ctx->corruptTemperatureCrc) {
-      rxData[2] ^= 0x01;
-    }
     if (ctx->corruptHumidityCrc) {
       rxData[5] ^= 0x01;
     }
@@ -1347,10 +1326,6 @@ void test_get_settings_snapshot_fields() {
   Config cfg = makeConfig(bus);
   cfg.i2cTimeoutMs = 77;
   cfg.offlineThreshold = 4;
-  gMillis = 0;
-  gMicros = 0;
-  gMillisStep = 1;
-  gMicrosStep = 1000;
   Status beginSt = device.begin(cfg);
   TEST_ASSERT_TRUE_MESSAGE(beginSt.ok(), beginSt.msg);
 
@@ -1596,11 +1571,6 @@ void test_low_level_command_helpers_write_and_read() {
   cfg.commandDelayMs = 1;
   cfg.offlineThreshold = 3;
 
-  gMillis = 0;
-  gMicros = 0;
-  gMillisStep = 1;
-  gMicrosStep = 1000;
-
   Status beginSt = device.begin(cfg);
   TEST_ASSERT_TRUE_MESSAGE(beginSt.ok(), beginSt.msg);
 
@@ -1658,11 +1628,6 @@ void test_low_level_command_helpers_map_expected_nack() {
   cfg.commandDelayMs = 1;
   cfg.offlineThreshold = 3;
   cfg.transportCapabilities = TransportCapability::READ_HEADER_NACK;
-
-  gMillis = 0;
-  gMicros = 0;
-  gMillisStep = 1;
-  gMicrosStep = 1000;
 
   Status beginSt = device.begin(cfg);
   TEST_ASSERT_TRUE_MESSAGE(beginSt.ok(), beginSt.msg);
@@ -1871,7 +1836,7 @@ void test_expected_nack_mapping() {
   gMillis = 123;
   gMillisStep = 0;
   uint8_t buf[6] = {};
-  Status st = device._i2cWriteReadTrackedAllowNoData(nullptr, 0, buf, sizeof(buf), true);
+  Status st = device._i2cWriteReadTracked(nullptr, 0, buf, sizeof(buf), true);
   TEST_ASSERT_EQUAL(Err::MEASUREMENT_NOT_READY, st.code);
   TEST_ASSERT_EQUAL_UINT8(0, device._consecutiveFailures);
   TEST_ASSERT_EQUAL_UINT32(123u, device._lastBusActivityMs);
@@ -2443,11 +2408,6 @@ void test_reset_to_defaults_clears_cache() {
   device._initialized = true;
   device._driverState = DriverState::READY;
 
-  gMillis = 0;
-  gMicros = 0;
-  gMillisStep = 1;
-  gMicrosStep = 1000;
-
   device._cachedSettings.mode = Mode::PERIODIC;
   device._cachedSettings.repeatability = Repeatability::LOW_REPEATABILITY;
   device._cachedSettings.periodicRate = PeriodicRate::MPS_4;
@@ -2482,11 +2442,6 @@ void test_reset_and_restore_applies_cached_settings() {
   device._config.recoverUseSoftReset = true;
   device._initialized = true;
   device._driverState = DriverState::READY;
-
-  gMillis = 0;
-  gMicros = 0;
-  gMillisStep = 1;
-  gMicrosStep = 1000;
 
   device._cachedSettings.mode = Mode::PERIODIC;
   device._cachedSettings.repeatability = Repeatability::MEDIUM_REPEATABILITY;
@@ -2536,11 +2491,6 @@ void test_art_setters_only_update_future_single_shot_configuration() {
   device._driverState = DriverState::READY;
   device._mode = Mode::ART;
   device._periodicActive = true;
-
-  gMillis = 0;
-  gMicros = 0;
-  gMillisStep = 1;
-  gMicrosStep = 1000;
 
   ctx.count = 0;
   Status st = device.setRepeatability(Repeatability::LOW_REPEATABILITY);
@@ -5886,23 +5836,39 @@ void test_recover_periodic_requires_break_before_success() {
 }
 
 void test_stop_periodic_waits_after_break() {
-  FakeTransport bus;
+  FrameScriptTransport ctx;
   SHT3xDevice device;
-  Config cfg = makeConfig(bus);
-  device._config = cfg;
-  device._initialized = true;
-  device._driverState = DriverState::READY;
-  device._periodicActive = true;
-  device._mode = Mode::PERIODIC;
-  device._config.mode = Mode::PERIODIC;
-  device._periodMs = 100;
-  device._lastCommandValid = false;
-  bus.nowMs = 10;
+  const Config cfg = makeFrameConfig(ctx);
+  TEST_ASSERT_TRUE(device.begin(cfg).ok());
+  TEST_ASSERT_TRUE(device.startPeriodic(PeriodicRate::MPS_10,
+                                        Repeatability::HIGH_REPEATABILITY).ok());
+  TEST_ASSERT_TRUE(device.requestMeasurement().inProgress());
+  PollJobResult result;
+  ctx.nowMs += 100U;
+  TEST_ASSERT_TRUE(device.pollJob(ctx.nowMs, 1, result).inProgress());
+  ctx.nowMs += cfg.commandDelayMs;
+  TEST_ASSERT_TRUE(device.pollJob(ctx.nowMs, 1, result).ok());
+  TEST_ASSERT_TRUE(device.measurementReady());
+  const uint32_t captured = device.sampleTimestampMs();
+  clearFrameLog(ctx);
 
-  Status st = device.stopPeriodic();
-  TEST_ASSERT_TRUE_MESSAGE(st.ok(), st.msg);
+  TEST_ASSERT_TRUE(device.stopPeriodic().ok());
   TEST_ASSERT_FALSE(device.isPeriodicActive());
-  TEST_ASSERT_TRUE(bus.nowMs >= 11u);
+  TEST_ASSERT_EQUAL(1, ctx.transferCount);
+  assertTransfer(ctx, 0, cfg, cfg.i2cAddress, 2, cmd::CMD_BREAK, 0);
+  TEST_ASSERT_TRUE(ctx.nowMs - ctx.transfers[0].timeMs >= 2U);
+  TEST_ASSERT_FALSE(device.measurementReady());
+  TEST_ASSERT_TRUE(device.hasSample());
+  TEST_ASSERT_EQUAL_UINT32(captured, device.sampleTimestampMs());
+
+  const uint32_t stopped = ctx.nowMs;
+  TEST_ASSERT_TRUE(device.stopPeriodic().ok());
+  TEST_ASSERT_EQUAL(1, ctx.transferCount);
+  TEST_ASSERT_EQUAL_UINT32(stopped, ctx.nowMs);
+  TEST_ASSERT_TRUE(device.hasSample());
+  TEST_ASSERT_TRUE(device.softReset().ok());
+  TEST_ASSERT_FALSE(device.hasSample());
+  TEST_ASSERT_EQUAL_UINT32(0, device.sampleTimestampMs());
 }
 
 void test_reset_and_restore_partial_alert_restore_failure_preserves_desired_cache() {
@@ -6036,11 +6002,6 @@ void test_raw_and_compensated_samples_remain_after_measurement_read() {
   SHT3xDevice device;
   Config cfg = makeConfig(bus);
 
-  gMillis = 0;
-  gMicros = 0;
-  gMillisStep = 1;
-  gMicrosStep = 1000;
-
   Status st = device.begin(cfg);
   TEST_ASSERT_TRUE_MESSAGE(st.ok(), st.msg);
 
@@ -6166,11 +6127,6 @@ void test_recover_transient_failure() {
   ctx.readScript[1] = Status::Ok();
   ctx.readCount = 2;
 
-  auto busReset = [](void* user) -> Status {
-    (void)user;
-    return Status::Ok();
-  };
-
   SHT3xDevice device;
   device._config.i2cWrite = scriptedWrite;
   device._config.i2cWriteRead = scriptedWriteRead;
@@ -6179,16 +6135,12 @@ void test_recover_transient_failure() {
   installTimingHooks(device);
   device._config.offlineThreshold = 1;
   device._config.recoverBackoffMs = 0;
-  device._config.busReset = busReset;
+  device._config.busReset = frameBusResetOk;
   device._config.recoverUseBusReset = true;
   device._config.recoverUseSoftReset = true;
   device._initialized = true;
   device._driverState = DriverState::READY;
 
-  gMillis = 0;
-  gMicros = 0;
-  gMillisStep = 1;
-  gMicrosStep = 1000;
   Status st = device.recover();
   TEST_ASSERT_TRUE(st.ok());
   TEST_ASSERT_EQUAL(Mode::SINGLE_SHOT, device._mode);
@@ -6215,10 +6167,6 @@ void test_recover_permanent_offline() {
   device._initialized = true;
   device._driverState = DriverState::READY;
 
-  gMillis = 0;
-  gMicros = 0;
-  gMillisStep = 1;
-  gMicrosStep = 1000;
   Status st = device.recover();
   TEST_ASSERT_FALSE(st.ok());
   TEST_ASSERT_TRUE(device._consecutiveFailures > 0);
@@ -6292,10 +6240,6 @@ void test_failed_recover_from_offline_keeps_latch_after_intermediate_success() {
   device._driverState = DriverState::OFFLINE;
   device._consecutiveFailures = device._config.offlineThreshold;
 
-  gMillis = 0;
-  gMicros = 0;
-  gMillisStep = 1;
-  gMicrosStep = 1000;
   Status st = device.recover();
   TEST_ASSERT_EQUAL(Err::I2C_TIMEOUT, st.code);
   TEST_ASSERT_EQUAL(DriverState::OFFLINE, device._driverState);

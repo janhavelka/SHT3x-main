@@ -21,15 +21,9 @@ public:
   void _clearClockSetCount() { _clockSetCalls = 0; }
   uint32_t _timeoutSetCount() const { return _timeoutSetCalls; }
   void _clearTimeoutSetCount() { _timeoutSetCalls = 0; }
-  
-  void beginTransmission(uint8_t addr) { _busCalls++; _addr = addr; _txLen = 0; }
-  size_t write(uint8_t data) { _txBuf[_txLen++] = data; return 1; }
-  size_t write(const uint8_t* data, size_t len) { 
-    for (size_t i = 0; i < len && _txLen < sizeof(_txBuf); i++) {
-      _txBuf[_txLen++] = data[i];
-    }
-    return len;
-  }
+
+  void beginTransmission(uint8_t addr) { _busCalls++; _addr = addr; }
+  size_t write(const uint8_t*, size_t len) { return len; }
   uint8_t endTransmission(bool stop = true) {
     _busCalls++;
     if (_transferHook != nullptr) _transferHook(_timeoutMs);
@@ -50,7 +44,6 @@ public:
     return result;
   }
   
-  int available() { return _rxLen - _rxIdx; }
   int read() { 
     if (_rxIdx < _rxLen) {
       _readCalls++;
@@ -94,8 +87,6 @@ public:
 
 private:
   uint8_t _addr = 0;
-  uint8_t _txBuf[64] = {};
-  size_t _txLen = 0;
   uint8_t _rxBuf[64] = {};
   size_t _rxLen = 0;
   size_t _rxIdx = 0;

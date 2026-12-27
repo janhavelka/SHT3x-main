@@ -997,16 +997,10 @@ private:
 
   Status _admitTrackedI2c() const;
 
-  /// Tracked I2C write-read (updates health)
+  /// Tracked I2C write-read with optional no-data handling (updates health)
   Status _i2cWriteReadTracked(const uint8_t* txBuf, size_t txLen,
                               uint8_t* rxBuf, size_t rxLen,
-                              bool logicalComplete = true);
-
-  /// Tracked I2C write-read with optional no-data handling (updates health)
-  Status _i2cWriteReadTrackedAllowNoData(const uint8_t* txBuf, size_t txLen,
-                                         uint8_t* rxBuf, size_t rxLen,
-                                         bool allowNoData,
-                                         bool logicalComplete = true);
+                              bool allowNoData, bool logicalComplete = true);
 
   /// Tracked I2C write (updates health)
   Status _i2cWriteTracked(const uint8_t* buf, size_t len,
@@ -1021,8 +1015,7 @@ private:
 
   Status _writeCommand(uint16_t command, bool tracked, bool logicalComplete = true);
   Status _writeCommandNoDelay(uint16_t command, bool tracked, bool logicalComplete = true);
-  Status _writeCommandWithData(uint16_t command, uint16_t data, bool tracked,
-                               bool logicalComplete = true);
+  Status _writeCommandWithData(uint16_t command, uint16_t data, bool logicalComplete);
   Status _readAfterCommand(uint8_t* buf, size_t len, bool tracked,
                            bool allowNoData = false, bool logicalComplete = true);
   Status _readOnly(uint8_t* buf, size_t len, bool tracked,
@@ -1061,12 +1054,13 @@ private:
   Status _waitMs(uint32_t delayMs);
   Status _readStatusRaw(uint16_t& raw, bool tracked,
                         bool logicalComplete = true);
-  Status _readMeasurementRawNoDelay(RawSample& out, bool tracked, bool allowNoData);
+  Status _readMeasurementRawNoDelay(RawSample& out, bool allowNoData);
   Status _enterPeriodic(PeriodicRate rate, Repeatability rep, bool art);
   Status _stopPeriodicInternal(bool* breakAttempted = nullptr);
   Status _applyCachedSettingsAfterReset();
   Status _admitRecoveryAttempt();
   Status _performRecoveryLadder();
+  void _clearAcquisition();
   void _setSafeBaseline();
   void _setDefaultsToConfigAndCache();
   void _syncCacheFromConfig();
