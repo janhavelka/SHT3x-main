@@ -157,6 +157,8 @@ static Status statusDiagnosticFailure(uint16_t raw) {
   return Status::Ok();
 }
 
+static constexpr char READ_HEADER_NACK_UNSUPPORTED[] = "Read-header NACK unsupported";
+
 static Status stableStatus(const Status& st) {
   if (st.ok()) {
     return Status::Ok();
@@ -164,7 +166,11 @@ static Status stableStatus(const Status& st) {
 
   const char* message = "Transport error";
   switch (st.code) {
-    case Err::I2C_ERROR: message = "I2C error"; break;
+    case Err::I2C_ERROR:
+      // Recognize only our own diagnostic without reading callback-owned text.
+      message = st.msg == READ_HEADER_NACK_UNSUPPORTED
+          ? READ_HEADER_NACK_UNSUPPORTED : "I2C error";
+      break;
     case Err::I2C_NACK_ADDR: message = "I2C address NACK"; break;
     case Err::I2C_NACK_DATA: message = "I2C data NACK"; break;
     case Err::I2C_NACK_READ: message = "I2C read-header NACK"; break;
@@ -2313,7 +2319,7 @@ Status SHT3x::_i2cWriteReadRaw(const uint8_t* txBuf, size_t txLen,
     const int32_t detail = (st.detail != 0)
         ? st.detail
         : static_cast<int32_t>(Err::I2C_NACK_READ);
-    return Status::Error(Err::I2C_ERROR, "Read-header NACK unsupported", detail);
+    return Status::Error(Err::I2C_ERROR, READ_HEADER_NACK_UNSUPPORTED, detail);
   }
   return st;
 }

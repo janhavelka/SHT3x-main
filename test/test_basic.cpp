@@ -4939,6 +4939,67 @@ void test_last_error_message_is_stable_after_transient_callback_buffer_changes()
   TEST_ASSERT_EQUAL_STRING("I2C timeout", cached.msg);
 }
 
+static Status pollFailedRead(SHT3xDevice& device, PreciseTimingTransport& ctx,
+                             TransportCapability capabilities, PollJobResult& result) {
+  Config cfg = makePreciseTimingConfig(ctx);
+  cfg.transportCapabilities = capabilities;
+  TEST_ASSERT_TRUE(device.bind(cfg).ok());
+  TEST_ASSERT_TRUE(device.requestMeasurement().inProgress());
+  TEST_ASSERT_TRUE(device.pollJob(ctx.nowMs, 1, result).inProgress());
+  advancePreciseTimeMs(ctx, device.estimateMeasurementTimeMs());
+  return device.pollJob(ctx.nowMs, 1, result);
+}
+
+void test_unsupported_read_header_nack_keeps_reason_in_both_caches() {
+  for (int32_t detail : {42, 0}) {
+    PreciseTimingTransport ctx;
+    ctx.readStatus = Status::Error(Err::I2C_NACK_READ, "callback NACK", detail);
+    SHT3xDevice device;
+    PollJobResult result;
+    const Status st = pollFailedRead(device, ctx, TransportCapability::NONE, result);
+    const int32_t expected = detail != 0 ? detail : static_cast<int32_t>(Err::I2C_NACK_READ);
+    for (const Status& status : {st, result.status, device.lastError(),
+                                 device.lastMeasurementStatus()}) {
+      TEST_ASSERT_EQUAL(Err::I2C_ERROR, status.code);
+      TEST_ASSERT_EQUAL_INT32(expected, status.detail);
+      TEST_ASSERT_EQUAL_STRING("Read-header NACK unsupported", status.msg);
+    }
+  }
+}
+
+void test_external_i2c_error_with_matching_text_caches_generic_reason() {
+  PreciseTimingTransport ctx;
+  char message[] = "Read-header NACK unsupported";
+  ctx.readStatus = Status::Error(Err::I2C_ERROR, message, 42);
+  SHT3xDevice device;
+  PollJobResult result;
+  const Status st = pollFailedRead(device, ctx, TransportCapability::NONE, result);
+  TEST_ASSERT_EQUAL(Err::I2C_ERROR, st.code);
+  TEST_ASSERT_EQUAL_INT32(42, st.detail);
+  TEST_ASSERT_EQUAL_STRING(message, st.msg);
+  message[0] = 'X';
+  for (const Status& cached : {device.lastError(), device.lastMeasurementStatus()}) {
+    TEST_ASSERT_EQUAL(Err::I2C_ERROR, cached.code);
+    TEST_ASSERT_EQUAL_INT32(42, cached.detail);
+    TEST_ASSERT_EQUAL_STRING("I2C error", cached.msg);
+  }
+}
+
+void test_declared_read_header_nack_keeps_specific_code() {
+  PreciseTimingTransport ctx;
+  ctx.readStatus = Status::Error(Err::I2C_NACK_READ, "callback NACK", 42);
+  SHT3xDevice device;
+  PollJobResult result;
+  const Status st = pollFailedRead(device, ctx, TransportCapability::READ_HEADER_NACK, result);
+  TEST_ASSERT_EQUAL(Err::I2C_NACK_READ, st.code);
+  TEST_ASSERT_EQUAL_INT32(42, st.detail);
+  for (const Status& cached : {device.lastError(), device.lastMeasurementStatus()}) {
+    TEST_ASSERT_EQUAL(Err::I2C_NACK_READ, cached.code);
+    TEST_ASSERT_EQUAL_INT32(42, cached.detail);
+    TEST_ASSERT_EQUAL_STRING("I2C read-header NACK", cached.msg);
+  }
+}
+
 void test_humidity_crc_failure_does_not_publish_new_frame() {
   PreciseTimingTransport ctx;
   ctx.nowMs = 800;
@@ -6390,6 +6451,9 @@ int main(int argc, char** argv) {
   RUN_TEST(test_observe_only_health_continues_i2c_and_counters_saturate);
   RUN_TEST(test_observe_only_measurement_hot_return_succeeds_without_rebind);
   RUN_TEST(test_last_error_message_is_stable_after_transient_callback_buffer_changes);
+  RUN_TEST(test_unsupported_read_header_nack_keeps_reason_in_both_caches);
+  RUN_TEST(test_external_i2c_error_with_matching_text_caches_generic_reason);
+  RUN_TEST(test_declared_read_header_nack_keeps_specific_code);
   RUN_TEST(test_humidity_crc_failure_does_not_publish_new_frame);
   RUN_TEST(test_protocol_failures_are_single_logical_failures_and_can_recover);
   RUN_TEST(test_serial_and_alert_reads_validate_each_crc_before_publishing);

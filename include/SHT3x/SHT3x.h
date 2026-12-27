@@ -776,10 +776,10 @@ public:
   Status clearStatus();
 
   /// Enable/disable heater.
-  /// @note The heater is intended for plausibility checks and condensation
-  ///       mitigation workflows, not normal measurement. Self-heating can affect
-  ///       temperature and humidity readings. Stop periodic/ART before changing
-  ///       it. The command is followed by a CRC-valid status read; cached heater
+  /// @note Use the heater for plausibility checks (SHT3x-DIS §4.10).
+  ///       Self-heating affects temperature and humidity readings. Stop
+  ///       periodic/ART before changing it. The driver reads status and
+  ///       verifies the CRC after the command. Cached heater
   ///       state is updated only when no command/checksum rejection is reported
   ///       and the returned heater bit matches the requested state.
   /// @note If the heater command succeeds but status verification fails, the

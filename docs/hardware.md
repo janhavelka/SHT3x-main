@@ -254,6 +254,8 @@ advance the real-hardware fault-injection coverage row above.
 
 Record these before treating a run as evidence:
 
+- Supply `--target-name` and `--operator` for accepted runner evidence.
+  The default `unspecified` for either field leaves the metadata incomplete.
 - Operator, date/time, branch, commit hash, and worktree state.
 - MCU board, framework, build environment, serial port, and baud rate.
 - Firmware version, module, chip marking, I2C address, and sensor variant.

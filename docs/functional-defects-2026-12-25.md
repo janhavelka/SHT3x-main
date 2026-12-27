@@ -2,7 +2,18 @@
 
 2026-12-25 · [`main` at `d5038e78e058`](https://github.com/janhavelka/SHT3x-main/commit/d5038e78e058ec28368b925464f26909b68bf725)
 
-**1 confirmed finding · Low · Open**
+**1 confirmed finding · Low · Fixed**
+
+Fixed in [`294d3cf`](https://github.com/janhavelka/SHT3x-main/commit/294d3cf13d645f05d7a55f1890c94e1376ede611).
+The snapshot now reports interruption only after a Break transfer attempt.
+Rerunning the host reproduction with the fix produced
+`modeInterrupted=0 statusValid=0 restored=1` when the offline latch blocked
+the write. The following native regressions failed before the fix and
+passed afterward.
+
+- `test_status_restore_offline_latch_never_attempts_break`
+- `test_status_restore_timeout_before_break_preserves_mode`
+- `test_status_restore_preflight_rejection_preserves_mode`
 
 Rechecked 2026-12-26 against `3d8f778`. The existing ambiguous Break timeout test covers an attempted transfer. The latch case here exits before any transport attempt.
 
@@ -23,7 +34,7 @@ The native Unity test binary passed all 135 tests with none ignored. It was buil
 
 ## 1. Status-with-restore reports an interruption even when Break never reaches the transport
 
-**Retain at low severity.** The offline latch works. The incorrect snapshot flags
+**Original assessment (low severity).** The offline latch works. The incorrect snapshot flags
 also appear in the shared CLI. The driver retains its local mode, but a failed
 Fetch Data command leaves the physical sensor state unverified.
 
@@ -34,11 +45,13 @@ periodic or ART mode, request a measurement and poll when due. Return
 `I2C_NACK_ADDR` from the Fetch Data write. After the job terminates, clear the
 transport log and call `readStatusWithModeRestore()`.
 
-**Rechecked 2026-12-27 against `b53d9e9`.** The driver sets both flags from the
-initial mode before calling `_stopPeriodicInternal()`. An early return keeps
-those values. The [README](../README.md) describes `modeInterrupted` in terms of
-sending Break and the [header](../include/SHT3x/SHT3x.h) in terms of stopping
-acquisition. Both rule out an interruption when the write never starts.
+**Rechecked 2026-12-27 against `b53d9e9`.** The driver set both flags from the
+initial mode before calling `_stopPeriodicInternal()`. An early return kept
+those values. The [README](https://github.com/janhavelka/SHT3x-main/blob/b53d9e9b01e97819c7663cf75368866a89108b97/README.md#L401)
+described `modeInterrupted` in terms of sending Break and the
+[header](https://github.com/janhavelka/SHT3x-main/blob/b53d9e9b01e97819c7663cf75368866a89108b97/include/SHT3x/SHT3x.h#L173)
+in terms of stopping acquisition. Both ruled out an interruption when the
+write never started.
 
 The host probe produced the same results in periodic and ART modes. Counts
 cover only the status-with-restore call. The flag pair is `modeInterrupted`,

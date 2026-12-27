@@ -14,9 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A general-call reset ACK now counts only as transport success and leaves
   target health and the offline latch intact. Callers relying on verification
   must complete an ensure-idle job or recover successfully after broadcasting.
+- Preserved the driver's unsupported read-header NACK reason and detail in
+  both `lastError()` and `lastMeasurementStatus()`.
 
 ### Changed
 
+- Clarified heater use for plausibility checks, the historical timing guards
+  and the operator and target metadata needed for hardware evidence.
 - Described how to carry a sensor validation fix into each integration.
 - Unified author, copyright and contact metadata: THYMOS Solution s.r.o., Jan Havelka, info@thymos.cz.
 - Clarified agent ownership, one branch per promptset, and automatic commit/push of verified work chunks.
@@ -417,7 +421,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Active periodic/ART repeatability and rate setters now update cached configuration only after the required restart succeeds.
 - Health behavior is now standardized on latched `OFFLINE`: normal public I2C operations return `BUSY` with `Driver is offline; call recover()` and do not touch I2C until `recover()` succeeds.
 
-- Command-delay and reset/break timing guards now return visible `IN_PROGRESS`/`TIMEOUT` statuses instead of spinning/yielding internally.
+- Command spacing and reset/Break waits use bounded loops that yield
+  cooperatively and return `TIMEOUT` if the timing guard expires.
 - Package exports now exclude docs, tests, CI, tooling, and local build/editor directories by default.
 
 ### Fixed
