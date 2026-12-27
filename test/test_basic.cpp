@@ -2,6 +2,7 @@
 /// @brief Basic unit tests for SHT3x driver
 
 #include <unity.h>
+#include <initializer_list>
 #include <type_traits>
 
 // Include stubs first
@@ -724,6 +725,8 @@ static void captureYield(void* user) {
 
 struct FrameScriptTransport {
   uint32_t nowMs = 1000;
+  bool freezeClock = false;
+  Status writePreflight = Status::Ok();
   Status writeStatus = Status::Ok();
   Status readStatus = Status::Ok();
   uint16_t failCommand = 0;
@@ -756,6 +759,9 @@ static Status frameWrite(uint8_t addr, const uint8_t* data, size_t len,
   (void)timeoutMs;
   auto* ctx = static_cast<FrameScriptTransport*>(user);
   ctx->writes++;
+  if (!ctx->writePreflight.ok()) {
+    return ctx->writePreflight;
+  }
   uint16_t command = 0;
   if (data != nullptr && len >= 2) {
     command = static_cast<uint16_t>((data[0] << 8) | data[1]);
@@ -845,7 +851,10 @@ static uint32_t frameNowUs(void* user) {
 }
 
 static void frameYield(void* user) {
-  static_cast<FrameScriptTransport*>(user)->nowMs++;
+  auto* ctx = static_cast<FrameScriptTransport*>(user);
+  if (!ctx->freezeClock) {
+    ++ctx->nowMs;
+  }
 }
 
 static Config makeFrameConfig(FrameScriptTransport& ctx) {
@@ -2811,6 +2820,210 @@ void test_clear_status_command_only_failure_and_busy_modes() {
   TEST_ASSERT_EQUAL_UINT32(0u, ctx.reads);
 }
 
+// Compare the target's health separately from physical bus activity.
+struct TargetHealth {
+  DriverState state;
+  uint8_t streak;
+  uint32_t successes, failures, protocol, notReady, inferred;
+  uint32_t lastOkMs, lastErrorMs;
+  Status error;
+};
+
+static TargetHealth targetHealth(const SHT3xDevice& device) {
+  return {device.state(), device.consecutiveFailures(), device.totalSuccess(),
+          device.totalFailures(), device.protocolFailures(), device.totalNotReady(),
+          device.totalInferredNotReady(), device.lastOkMs(), device.lastErrorMs(),
+          device.lastError()};
+}
+
+static void assertTargetHealth(const TargetHealth& before, const SHT3xDevice& device) {
+  TEST_ASSERT_EQUAL(before.state, device.state());
+  TEST_ASSERT_EQUAL_UINT8(before.streak, device.consecutiveFailures());
+  TEST_ASSERT_EQUAL_UINT32(before.successes, device.totalSuccess());
+  TEST_ASSERT_EQUAL_UINT32(before.failures, device.totalFailures());
+  TEST_ASSERT_EQUAL_UINT32(before.protocol, device.protocolFailures());
+  TEST_ASSERT_EQUAL_UINT32(before.notReady, device.totalNotReady());
+  TEST_ASSERT_EQUAL_UINT32(before.inferred, device.totalInferredNotReady());
+  TEST_ASSERT_EQUAL_UINT32(before.lastOkMs, device.lastOkMs());
+  TEST_ASSERT_EQUAL_UINT32(before.lastErrorMs, device.lastErrorMs());
+  TEST_ASSERT_EQUAL(before.error.code, device.lastError().code);
+  TEST_ASSERT_EQUAL_INT32(before.error.detail, device.lastError().detail);
+  TEST_ASSERT_EQUAL_STRING(before.error.msg, device.lastError().msg);
+}
+
+static void assertRestorePlan(const CachedSettings& before, const SHT3xDevice& device) {
+  TEST_ASSERT_TRUE(device.hasCachedSettings());
+  const CachedSettings after = device.getCachedSettings();
+  TEST_ASSERT_EQUAL(before.mode, after.mode);
+  TEST_ASSERT_EQUAL(before.periodicRate, after.periodicRate);
+  TEST_ASSERT_EQUAL(before.repeatability, after.repeatability);
+  TEST_ASSERT_EQUAL(before.clockStretching, after.clockStretching);
+  TEST_ASSERT_EQUAL(before.heaterEnabled, after.heaterEnabled);
+  for (size_t i = 0; i < 4; ++i) {
+    TEST_ASSERT_EQUAL(before.alertValid[i], after.alertValid[i]);
+    TEST_ASSERT_EQUAL_UINT16(before.alertRaw[i], after.alertRaw[i]);
+  }
+}
+
+static void assertStopFailure(const StatusReadSnapshot& snap, Err error,
+                              Mode initial, Mode finalMode, bool attempted) {
+  TEST_ASSERT_EQUAL(error, snap.stopStatus.code);
+  TEST_ASSERT_EQUAL(initial, snap.initialMode);
+  TEST_ASSERT_EQUAL(finalMode, snap.finalMode);
+  TEST_ASSERT_FALSE(snap.statusValid);
+  TEST_ASSERT_EQUAL(Err::UNSUPPORTED, snap.statusReadStatus.code);
+  TEST_ASSERT_TRUE(snap.restoreStatus.ok());
+  TEST_ASSERT_EQUAL(attempted, snap.modeInterrupted);
+  TEST_ASSERT_EQUAL(!attempted, snap.restored);
+}
+
+static void checkBlockedBreak(SHT3xDevice& device, FrameScriptTransport& ctx,
+                              Mode mode, Err error, uint32_t callbacks) {
+  const TargetHealth health = targetHealth(device);
+  const CachedSettings plan = device.getCachedSettings();
+  const bool verified = device.hardwareStateValid();
+  const uint32_t writesOk = device.transportSuccess();
+  const uint32_t failures = device.transportFailures();
+  const uint32_t lastBus = device.lastBusActivityMs();
+  clearFrameLog(ctx);
+  StatusReadSnapshot snap;
+  snap.modeInterrupted = true;
+  snap.restored = false;
+  snap.statusValid = true;
+  snap.statusReadStatus = Status::Ok();
+  snap.restoreStatus = Status::Error(Err::I2C_ERROR, "stale");
+  const Status st = device.readStatusWithModeRestore(snap);
+  TEST_ASSERT_EQUAL(error, st.code);
+  TEST_ASSERT_EQUAL_UINT32(callbacks, ctx.writes);
+  TEST_ASSERT_EQUAL_UINT32(0, ctx.reads);
+  TEST_ASSERT_EQUAL(0, ctx.commandCount);
+  TEST_ASSERT_TRUE(device.isPeriodicActive());
+  TEST_ASSERT_EQUAL(verified, device.hardwareStateValid());
+  TEST_ASSERT_EQUAL_UINT32(writesOk, device.transportSuccess());
+  TEST_ASSERT_EQUAL_UINT32(failures, device.transportFailures());
+  TEST_ASSERT_EQUAL_UINT32(lastBus, device.lastBusActivityMs());
+  assertTargetHealth(health, device);
+  assertRestorePlan(plan, device);
+  assertStopFailure(snap, error, mode, mode, false);
+}
+
+static void failFetchJobs(SHT3xDevice& device, FrameScriptTransport& ctx,
+                          Mode mode, uint8_t threshold, HealthPolicy policy) {
+  Config cfg = makeFrameConfig(ctx);
+  cfg.offlineThreshold = threshold;
+  cfg.healthPolicy = policy;
+  TEST_ASSERT_TRUE(device.begin(cfg).ok());
+  TEST_ASSERT_TRUE(device.setMode(mode).ok());
+  ctx.failCommand = cmd::CMD_FETCH_DATA;
+  ctx.failCommandStatus = Status::Error(Err::I2C_NACK_ADDR, "fetch NACK", -30);
+  for (uint8_t i = 0; i < threshold; ++i) {
+    clearFrameLog(ctx);
+    TEST_ASSERT_TRUE(device.requestMeasurement().inProgress());
+    ctx.nowMs += 1100U;
+    PollJobResult result;
+    const Status st = device.pollJob(ctx.nowMs, 1, result);
+    TEST_ASSERT_EQUAL(Err::I2C_NACK_ADDR, st.code);
+    TEST_ASSERT_TRUE(result.terminal);
+    TEST_ASSERT_EQUAL_UINT16(cmd::CMD_FETCH_DATA, ctx.lastCommand);
+    TEST_ASSERT_EQUAL_UINT32(1, ctx.writes);
+    TEST_ASSERT_EQUAL_UINT32(0, ctx.reads);
+  }
+  TEST_ASSERT_EQUAL(DriverState::OFFLINE, device.state());
+}
+
+void test_status_restore_offline_latch_never_attempts_break() {
+  for (Mode mode : {Mode::PERIODIC, Mode::ART}) {
+    for (uint8_t threshold : {1, 5}) {
+      FrameScriptTransport ctx;
+      SHT3xDevice device;
+      failFetchJobs(device, ctx, mode, threshold, HealthPolicy::LATCH_OFFLINE);
+      checkBlockedBreak(device, ctx, mode, Err::BUSY, 0);
+    }
+  }
+}
+
+void test_status_restore_observe_only_can_restart_after_fetch_failure() {
+  for (Mode mode : {Mode::PERIODIC, Mode::ART}) {
+    FrameScriptTransport ctx;
+    SHT3xDevice device;
+    failFetchJobs(device, ctx, mode, 1, HealthPolicy::OBSERVE_ONLY);
+    clearFrameLog(ctx);
+    StatusReadSnapshot snap;
+    TEST_ASSERT_TRUE(device.readStatusWithModeRestore(snap).ok());
+    TEST_ASSERT_TRUE(snap.modeInterrupted && snap.restored && snap.statusValid);
+    TEST_ASSERT_EQUAL(mode, snap.initialMode);
+    TEST_ASSERT_EQUAL(mode, snap.finalMode);
+    TEST_ASSERT_TRUE(device.isPeriodicActive());
+    TEST_ASSERT_EQUAL_UINT32(3, ctx.writes);
+    TEST_ASSERT_EQUAL_UINT32(1, ctx.reads);
+    TEST_ASSERT_EQUAL_UINT16(cmd::CMD_BREAK, ctx.commands[0]);
+    TEST_ASSERT_EQUAL_UINT16(cmd::CMD_READ_STATUS, ctx.commands[1]);
+    TEST_ASSERT_EQUAL_UINT16(mode == Mode::ART ? cmd::CMD_ART : cmd::CMD_PERIODIC_1_HIGH,
+                             ctx.commands[2]);
+  }
+}
+
+void test_status_restore_timeout_before_break_preserves_mode() {
+  FrameScriptTransport ctx;
+  SHT3xDevice device;
+  TEST_ASSERT_TRUE(device.begin(makeFrameConfig(ctx)).ok());
+  TEST_ASSERT_TRUE(device.startArt().ok());
+  ctx.freezeClock = true;
+  checkBlockedBreak(device, ctx, Mode::ART, Err::TIMEOUT, 0);
+}
+
+void test_status_restore_preflight_rejection_preserves_mode() {
+  FrameScriptTransport ctx;
+  SHT3xDevice device;
+  TEST_ASSERT_TRUE(device.begin(makeFrameConfig(ctx)).ok());
+  TEST_ASSERT_TRUE(device.setMode(Mode::PERIODIC).ok());
+  for (Err error : {Err::INVALID_CONFIG, Err::INVALID_PARAM}) {
+    ctx.writePreflight = Status::Error(error, "adapter rejected write");
+    checkBlockedBreak(device, ctx, Mode::PERIODIC, error, 1);
+  }
+}
+
+void test_status_restore_timeout_after_break_reports_interruption() {
+  FrameScriptTransport ctx;
+  SHT3xDevice device;
+  TEST_ASSERT_TRUE(device.begin(makeFrameConfig(ctx)).ok());
+  TEST_ASSERT_TRUE(device.startArt().ok());
+  clearFrameLog(ctx);
+  ctx.nowMs += 2U;
+  ctx.freezeClock = true;
+  StatusReadSnapshot snap;
+  TEST_ASSERT_EQUAL(Err::TIMEOUT, device.readStatusWithModeRestore(snap).code);
+  assertStopFailure(snap, Err::TIMEOUT, Mode::ART, Mode::SINGLE_SHOT, true);
+  TEST_ASSERT_FALSE(device.isPeriodicActive());
+  TEST_ASSERT_FALSE(device.hardwareStateValid());
+  TEST_ASSERT_EQUAL_UINT32(1, ctx.writes);
+  TEST_ASSERT_EQUAL_UINT16(cmd::CMD_BREAK, ctx.lastCommand);
+  TEST_ASSERT_EQUAL_UINT32(0, ctx.reads);
+}
+
+void test_status_restore_restart_failure_takes_precedence_over_bad_crc() {
+  FrameScriptTransport ctx;
+  SHT3xDevice device;
+  TEST_ASSERT_TRUE(device.begin(makeFrameConfig(ctx)).ok());
+  TEST_ASSERT_TRUE(device.startArt().ok());
+  clearFrameLog(ctx);
+  ctx.corruptStatusCrc = true;
+  ctx.failCommand = cmd::CMD_ART;
+  ctx.failCommandStatus = Status::Error(Err::I2C_TIMEOUT, "restart timeout", -51);
+  StatusReadSnapshot snap;
+  const Status st = device.readStatusWithModeRestore(snap);
+  TEST_ASSERT_EQUAL(Err::I2C_TIMEOUT, st.code);
+  TEST_ASSERT_EQUAL_INT32(-51, st.detail);
+  TEST_ASSERT_EQUAL(Err::CRC_MISMATCH, snap.statusReadStatus.code);
+  TEST_ASSERT_EQUAL(Err::I2C_TIMEOUT, snap.restoreStatus.code);
+  TEST_ASSERT_TRUE(snap.modeInterrupted);
+  TEST_ASSERT_FALSE(snap.statusValid);
+  TEST_ASSERT_FALSE(snap.restored);
+  TEST_ASSERT_EQUAL(Mode::SINGLE_SHOT, snap.finalMode);
+  TEST_ASSERT_EQUAL_UINT32(3, ctx.writes);
+  TEST_ASSERT_EQUAL_UINT32(1, ctx.reads);
+}
+
 void test_status_with_mode_restore_break_failure_leaves_periodic_active() {
   FrameScriptTransport ctx;
   SHT3xDevice device;
@@ -2828,10 +3041,9 @@ void test_status_with_mode_restore_break_failure_leaves_periodic_active() {
   st = device.readStatusWithModeRestore(snap);
   TEST_ASSERT_EQUAL(Err::I2C_TIMEOUT, st.code);
   TEST_ASSERT_EQUAL_INT32(-31, st.detail);
-  TEST_ASSERT_TRUE(snap.modeInterrupted);
-  TEST_ASSERT_FALSE(snap.restored);
-  TEST_ASSERT_EQUAL(Err::I2C_TIMEOUT, snap.stopStatus.code);
-  TEST_ASSERT_EQUAL(Err::UNSUPPORTED, snap.statusReadStatus.code);
+  assertStopFailure(snap, Err::I2C_TIMEOUT, Mode::PERIODIC, Mode::PERIODIC, true);
+  TEST_ASSERT_EQUAL_INT32(-31, snap.stopStatus.detail);
+  TEST_ASSERT_FALSE(device.hardwareStateValid());
   TEST_ASSERT_TRUE(device.isPeriodicActive());
   TEST_ASSERT_EQUAL(Mode::PERIODIC, device._mode);
   TEST_ASSERT_EQUAL(1u, ctx.commandCount);
@@ -5876,6 +6088,12 @@ int main(int argc, char** argv) {
   RUN_TEST(test_read_settings_periodic_exposes_status_busy_reason);
   RUN_TEST(test_read_settings_transport_failure_is_preserved);
   RUN_TEST(test_clear_status_command_only_failure_and_busy_modes);
+  RUN_TEST(test_status_restore_offline_latch_never_attempts_break);
+  RUN_TEST(test_status_restore_observe_only_can_restart_after_fetch_failure);
+  RUN_TEST(test_status_restore_timeout_before_break_preserves_mode);
+  RUN_TEST(test_status_restore_preflight_rejection_preserves_mode);
+  RUN_TEST(test_status_restore_timeout_after_break_reports_interruption);
+  RUN_TEST(test_status_restore_restart_failure_takes_precedence_over_bad_crc);
   RUN_TEST(test_status_with_mode_restore_break_failure_leaves_periodic_active);
   RUN_TEST(test_status_with_mode_restore_status_write_failure_restores_periodic);
   RUN_TEST(test_status_with_mode_restore_status_read_failure_restores_periodic);

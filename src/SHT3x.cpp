@@ -1458,23 +1458,19 @@ Status SHT3x::readStatusWithModeRestore(StatusReadSnapshot& out) {
 
   out.initialMode = initialMode;
   out.finalMode = _mode;
-  out.modeInterrupted = restorePeriodic;
-  out.restored = !restorePeriodic;
 
   if (!restorePeriodic) {
     Status st = readStatus(out.status);
     out.statusReadStatus = st;
     out.statusValid = st.ok();
-    out.finalMode = _mode;
-    out.restored = true;
     return st;
   }
 
-  Status stStop = _stopPeriodicInternal();
-  out.stopStatus = stStop;
+  out.stopStatus = _stopPeriodicInternal(&out.modeInterrupted);
   out.finalMode = _mode;
-  if (!stStop.ok()) {
-    return stStop;
+  if (!out.stopStatus.ok()) {
+    out.restored = !out.modeInterrupted;
+    return out.stopStatus;
   }
 
   uint16_t raw = 0;
@@ -2818,7 +2814,10 @@ Status SHT3x::_enterPeriodic(PeriodicRate rate, Repeatability rep, bool art) {
   return Status::Ok();
 }
 
-Status SHT3x::_stopPeriodicInternal() {
+Status SHT3x::_stopPeriodicInternal(bool* breakAttempted) {
+  if (breakAttempted != nullptr) {
+    *breakAttempted = false;
+  }
   if (!_periodicActive) {
     _measurementRequested = false;
     _measurementReady = false;
@@ -2840,6 +2839,10 @@ Status SHT3x::_stopPeriodicInternal() {
   }
 
   Status st = _writeCommand(cmd::CMD_BREAK, true);
+  if (breakAttempted != nullptr) {
+    // Capture the write outcome before a separate settle wait can time out.
+    *breakAttempted = st.ok() || isTransportError(st.code);
+  }
   if (!st.ok()) {
     return st;
   }

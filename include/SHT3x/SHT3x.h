@@ -170,7 +170,7 @@ struct StatusReadSnapshot {
   Status restoreStatus = Status::Ok();                        ///< Restore result; OK when no restore was needed or restore succeeded
   Mode initialMode = Mode::SINGLE_SHOT;                       ///< Mode observed before the operation
   Mode finalMode = Mode::SINGLE_SHOT;                         ///< Mode after all attempted steps
-  bool modeInterrupted = false;                               ///< True when periodic/ART was stopped for this read
+  bool modeInterrupted = false;                               ///< Break transfer attempted. On failure the physical effect may be uncertain.
   bool restored = true;                                       ///< True when no restore was needed or restore succeeded
 };
 
@@ -751,10 +751,12 @@ public:
   Status readStatus(StatusRegister& out);
 
   /// Read status, breaking and restoring periodic/ART mode when needed.
-  /// @note This is disruptive in periodic/ART mode: it sends Break, aborts the
-  ///       current acquisition cadence, reads status, and attempts to restore
-  ///       the prior periodic or ART mode. Inspect the snapshot for partial
-  ///       stop/read/restore results when this returns an error. statusValid is
+  /// @note In periodic/ART mode this attempts Break, a status command and
+  ///       read, then a restart (at most four transport callbacks). Break
+  ///       interrupts acquisition cadence. A refusal before transfer leaves
+  ///       modeInterrupted false and restored true. An attempted Break can
+  ///       have an uncertain effect on failure. Inspect stopStatus,
+  ///       statusReadStatus and restoreStatus to locate the failure. statusValid is
   ///       true only when the status read step succeeded; restored is true only
   ///       when no restore was needed or the previous periodic/ART mode was
   ///       restarted successfully. If both status read and restore fail, the
@@ -1051,7 +1053,7 @@ private:
                         bool logicalComplete = true);
   Status _readMeasurementRawNoDelay(RawSample& out, bool tracked, bool allowNoData);
   Status _enterPeriodic(PeriodicRate rate, Repeatability rep, bool art);
-  Status _stopPeriodicInternal();
+  Status _stopPeriodicInternal(bool* breakAttempted = nullptr);
   Status _applyCachedSettingsAfterReset();
   Status _admitRecoveryAttempt();
   Status _performRecoveryLadder();

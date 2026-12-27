@@ -7,10 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Corrected the status snapshot and CLI interruption flags when command
+  spacing, the offline latch or adapter preflight prevents a Break transfer.
+
 ### Changed
 
-- Clarified when the status-with-restore snapshot can falsely report an
-  interruption in periodic and ART modes.
 - Described how to carry a sensor validation fix into each integration.
 - Unified author, copyright and contact metadata: THYMOS Solution s.r.o., Jan Havelka, info@thymos.cz.
 - Clarified agent ownership, one branch per promptset, and automatic commit/push of verified work chunks.

@@ -393,16 +393,18 @@ explicitly allow Fetch Data while periodic/ART acquisition is active, so
 issuing an undocumented command sequence.
 
 Use `readStatusWithModeRestore()` when ALERT diagnosis is needed while
-periodic/ART mode is active. It sends Break, reads the status register, then
-attempts to restore the previous periodic or ART mode. This aborts the current
-conversion cadence and restarts timing from the restore point. Inspect
+periodic/ART mode is active. It attempts Break, reads the status register, then
+attempts to restore the previous periodic or ART mode. An accepted Break aborts
+the current conversion cadence. Timing restarts from the restore point. Inspect
 `StatusReadSnapshot::stopStatus`, `statusReadStatus`, and `restoreStatus` if the
-helper returns an error. `statusValid` is true only when the status-read step
-succeeded, `modeInterrupted` reports whether Break was sent, `finalMode` reports
-the driver mode after all attempted steps, and `restored` is true only when no
-restore was needed or the previous periodic/ART mode was restarted. If both the
-status-read step and restore step fail, the top-level return reports the restore
-failure; inspect `statusReadStatus` for the earlier status-read failure.
+helper returns an error. `BUSY` alone cannot identify the failed step.
+`modeInterrupted` means the Break transfer was attempted. A transport timeout
+can leave the physical effect uncertain. A blocked or preflight-rejected
+write leaves `modeInterrupted=false` and `restored=true` because no restart
+was needed. After an attempted Break, `restored` requires a successful restart.
+`finalMode` reports the local driver mode and `statusValid` records whether
+the status read succeeded. If the read and restart both fail, the helper
+returns the restart failure. Inspect `statusReadStatus` for the read failure.
 
 `readSettings()` remains non-disruptive. If it cannot read status, it sets
 `statusValid=false` and records the exact reason in
@@ -543,7 +545,7 @@ because the vendor requirement is command-to-next-command spacing.
 | `setRepeatability()` / `setPeriodicRate()` | 0 when idle or in ART; restart sequence only in periodic mode | Bounded by `startPeriodic()` for an active periodic restart | ART changes only the desired restore cache because its fixed command encodes neither setting. Periodic restart failures leave the last fully applied cache intact. |
 | `setClockStretching()` | 0 transactions | none | Selects the single-shot command family only. `readSerialNumber()` takes its own explicit `stretch` argument and ignores this setting. |
 | `readStatus()` / `readHeaterStatus()` | Status command + receive-only read | command spacing + write/read timeout | Returns `BUSY` during any cooperative job or active periodic/ART. |
-| `readStatusWithModeRestore()` | Break, status read, periodic/ART restart | bounded multi-step sequence | Interrupts cadence; inspect step statuses on failure. |
+| `readStatusWithModeRestore()` | Up to 4 callbacks for Break, status command and read, then restart | Command spacing, callback timeouts and 2 ms Break wait | An accepted Break interrupts cadence. Inspect step statuses on failure. |
 | `clearStatus()` | Clear-status command | command spacing + write timeout | Destructive for status flags 15, 11, 10, and 4. |
 | `setHeater()` | 3: heater command + status command/read | command spacing + three callback bounds | Verifies status diagnostics and the resulting heater bit before committing the cache. On verification failure the physical heater may already have changed while the cache remains unchanged. Blocked while periodic/ART is active. |
 | `readSerialNumber()` | Serial command + receive-only 6-byte read | command spacing + write/read timeout | CRC-checks both serial words. |
