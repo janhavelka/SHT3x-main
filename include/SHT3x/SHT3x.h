@@ -351,10 +351,12 @@ public:
   ///       a successful hard/general-call reset followed by validated status.
   ///       Interface reset alone does not prove acquisition stopped.
   ///       General-call reset is used only when explicitly enabled because it
-  ///       affects all supporting devices on the bus.
+  ///       affects all supporting devices on the bus. After a successful
+  ///       broadcast, recovery checks the configured target's status once,
+  ///       including its CRC and command/checksum diagnostics.
   ///       This is a synchronous maintenance convenience API. External owners
   ///       should normally schedule requestEnsureIdle() instead.
-  /// @return Status::Ok() if device now responsive, error otherwise
+  /// @return OK after establishing verified idle state, error otherwise.
   Status recover();
 
   /// Recover communication and reset the driver's desired settings to defaults.
@@ -408,12 +410,12 @@ public:
   bool isPeriodicActive() const { return _periodicActive; }
 
   /// True only after typed reconciliation established a known acquisition baseline.
-  /// Raw/advanced command access, any failed tracked transport callback, and
-  /// incomplete ensure-idle mutations invalidate it. Cancelling a measurement
-  /// whose result may still become pending does not invalidate the acquisition
-  /// mode. Nothing on the success path restores it: once invalidated, only
-  /// requestEnsureIdle(), begin(), softReset(), generalCallReset(), recover(),
-  /// resetToDefaults() or resetAndRestore() can re-establish it.
+  /// Raw/advanced command access, failed tracked transfers, accepted broadcast
+  /// resets and incomplete ensure-idle mutations invalidate it. Cancelling a
+  /// measurement whose result may still become pending preserves acquisition
+  /// mode. To restore verification, successfully complete the job scheduled by
+  /// requestEnsureIdle() or successfully call begin(), softReset(), recover(),
+  /// resetToDefaults() or resetAndRestore().
   /// @return true when the driver has verified its acquisition-state baseline.
   bool hardwareStateValid() const { return _hardwareStateValid; }
 
@@ -451,10 +453,11 @@ public:
   uint32_t totalFailures() const { return _totalFailures; }
 
   /// Total complete tracked logical-operation success count for the current driver session.
+  /// @note A general-call ACK cannot identify the target and is excluded.
   /// @return Saturating logical-success count.
   uint32_t totalSuccess() const { return _totalSuccess; }
 
-  /// Total successful transport callbacks, including intermediate command writes.
+  /// Total successful tracked callbacks, including intermediate writes and broadcasts.
   /// @return Saturating successful-callback count.
   uint32_t transportSuccess() const { return _transportSuccess; }
 
@@ -817,12 +820,17 @@ public:
   /// General call reset (bus-wide).
   /// @note Resets every supporting device on the bus and is therefore an
   ///       application/bus-manager decision guarded by Config::allowGeneralCallReset.
-  ///       It is disabled by default and is used by recover() only when that
-  ///       explicit opt-in is set. On success, local measurement state is
-  ///       cleared and mode is set to SINGLE_SHOT.
-  /// @return OK when the broadcast succeeds, INVALID_CONFIG when
-  ///         Config::allowGeneralCallReset is false, or a precondition/transport
-  ///         error.
+  ///       Disabled by default. Allows one timed write even while OFFLINE,
+  ///       with command spacing and a bounded 3 ms reset wait. No target read.
+  ///       An ACK counts as transport success only. It invalidates
+  ///       hardwareStateValid() and leaves target health and any latch intact.
+  ///       A failed transfer can still reset devices. A transfer or settle
+  ///       failure leaves hardware state unverified.
+  /// @return OK when the broadcast succeeded and settled. This clears local
+  ///         measurement state, selects SINGLE_SHOT and retains cached settings.
+  ///         Complete requestEnsureIdle() or recover() to verify the target.
+  ///         Returns INVALID_CONFIG when disabled, or the precondition,
+  ///         transfer or timing error on failure.
   Status generalCallReset();
 
   // =========================================================================
@@ -982,8 +990,9 @@ private:
   /// Raw I2C write to alternate address (no health tracking)
   Status _i2cWriteRawAddr(uint8_t addr, const uint8_t* buf, size_t len);
 
-  /// Tracked I2C write to alternate address (updates health)
-  Status _i2cWriteRawAddrTracked(uint8_t addr, const uint8_t* buf, size_t len);
+  /// Tracked I2C write to an explicit address (updates health)
+  Status _i2cWriteRawAddrTracked(uint8_t addr, const uint8_t* buf, size_t len,
+                                 bool logicalComplete);
 
   Status _admitTrackedI2c() const;
 

@@ -376,6 +376,7 @@ zero I2C. The new value is visible immediately through `getRepeatability()`,
 - `Err::CANCELLED` is a local terminal result and never implies an I2C attempt.
 - Expected periodic not-ready handling does not count as a failure. Validation errors and pre-bind setup problems do not transition the driver into `DEGRADED` or `OFFLINE`.
 - `totalSuccess()`/`totalFailures()` and `consecutiveFailures()` describe complete logical operations. A CRC/checksum failure or sensor-reported command rejection is one logical failure and participates in `DEGRADED`/`OFFLINE` health, but increments `protocolFailures()` rather than `transportFailures()`.
+- A general-call ACK updates bus activity and `transportSuccess()` only. It leaves the target's logical counters, timestamps, last error and health state unchanged. A failed transfer counts once in each of `transportFailures()` and `totalFailures()`.
 - `transportSuccess()`/`transportFailures()` count physical callbacks. Periodic no-data observations are excluded: `totalNotReady()` counts proven read-header NACKs, while `totalInferredNotReady()` counts bounded generic read errors inferred as no-data when the adapter cannot prove a NACK. All counters saturate.
 
 ### ALERT and Status Register
@@ -556,7 +557,7 @@ because the vendor requirement is command-to-next-command spacing.
 | `readCommand()` | Command write + receive-only read | command spacing + write/read timeout | Read length is capped to documented SHT3x frame sizes. |
 | `probe()` | Status command + read via raw transport | command spacing + write/read timeout | Returns `BUSY` during periodic/ART. Otherwise diagnostic only; does not update logical, transport, protocol, or state health. |
 | `softReset()` | Soft-reset command | command spacing + write timeout + 3 ms reset wait | Blocked while periodic/ART is active. Success clears pending measurement/sample state and leaves local mode as single-shot. |
-| `generalCallReset()` | General-call write to address `0x00` | command spacing + write timeout + 3 ms reset wait | Bus-wide, disabled by default, and an application/bus-manager policy. Success clears local measurement state and leaves local mode as single-shot. |
+| `generalCallReset()` | 1 write of `0x06` to `0x00`, no target read | command spacing + write timeout + 3 ms reset wait | OK means the broadcast succeeded and settled. Clears local samples and measurement state, selects single-shot and retains the restore plan. Target state remains unverified. |
 | `interfaceReset()` | Application callback only | bounded by callback contract | Callback must implement the SCL sequence and return a `Status`; every attempt invalidates verified state and starts tIDLE, even on failure. |
 | `recover()` | 2–15 callbacks maximum when every ladder option is enabled (at most 13 I2C callbacks plus interface/hard-reset callbacks) | Each enabled reset wait is bounded; no retry loop | A probe can short-circuit only when hardware state was already verified idle. Unknown state requires Break+soft reset or a hard/general-call reset plus validated status; interface reset alone proves only communication. Use `requestEnsureIdle()` for owner-safe startup/reconciliation. |
 | `resetToDefaults()` | Recovery bound plus 1 soft-reset callback | Same finite ladder, then command spacing + write timeout + 3 ms reset wait | Always performs a physical soft reset after recovery before committing local defaults. Failure after an admitted attempt begins can leave partial/indeterminate physical state; the restore cache is unchanged and `hardwareStateValid()` is false. Precondition/backoff rejections preserve state. |
@@ -598,9 +599,15 @@ counters are visible but no caller-authorized I2C attempt is suppressed.
 `probe()` remains raw/diagnostic and does not update health counters.
 
 After a successful `recover()`, the driver is left in **SINGLE_SHOT** idle mode with measurement state cleared. If you need periodic/ART/heater, re-apply those settings in your orchestrator.
-General-call reset is bus-wide, resets every supporting device on the bus, and
-is disabled unless `allowGeneralCallReset` is set. Treat it as a bus-manager or
-application decision, not a sensor-driver default.
+
+Only the application or bus manager should opt into `allowGeneralCallReset`.
+It defaults to false because the reset can affect every supporting device.
+The direct helper can run while OFFLINE. Any responder can ACK, so an ACK
+invalidates `hardwareStateValid()` and cannot clear the offline latch.
+Even a failed write may have reset devices. If you relied on direct reset
+for verification, now drive `requestEnsureIdle()` to successful completion
+or require successful `recover()`. The recovery ladder checks the addressed
+sensor's status, CRC and command/checksum diagnostics after a broadcast.
 
 Two explicit reset APIs are available:
 

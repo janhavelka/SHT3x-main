@@ -47,7 +47,7 @@ ISR-safe; serialize access in the owning task.
    `JobRequest` to `requestEnsureIdle()`. Advance it with
    `pollJob(nowMs, 1, result)` until it returns a terminal result. This is the
    owner-safe way to establish a verified acquisition baseline. The synchronous
-   `begin()`, `softReset()`, `generalCallReset()`, `recover()`,
+   `begin()`, `softReset()`, `recover()`,
    `resetToDefaults()` and `resetAndRestore()` also establish it, at the
    blocking cost described under "Synchronous Helpers" below.
 4. For a sample, call `requestMeasurement(JobRequest)` and poll the same way.
@@ -86,6 +86,12 @@ roughly 0.66 s for `recover()` and 1.45 s for `resetAndRestore()`, plus your
 reset callbacks, which the driver does not bound at all. An I2C task with a
 short tick or a task watchdog must either budget for that or stay on
 `requestEnsureIdle()`, which spreads the same reconciliation across polls.
+
+For a disruptive `readStatusWithModeRestore()`, inspect `stopStatus`,
+`statusReadStatus` and `restoreStatus` to locate a failure. `BUSY` alone
+cannot identify the step. `modeInterrupted` records a Break transfer attempt
+even when the physical effect is uncertain. If admission or preflight
+prevents the write, `restored` stays true because no restart was needed.
 
 If your scheduler keeps 64-bit deadlines, pass the low 32 bits into
 `JobRequest::deadlineMs`. The driver's comparisons are wrap-safe as long as the
@@ -135,8 +141,22 @@ Rules that matter in practice:
   presence, and not proof that the application's data is good.
 - `hardwareStateValid()` is the separate question of whether the driver has
   verified the sensor's acquisition state. Passive `bind()` leaves it false.
-- General-call reset affects every device on the bus, so it stays an
-  application/bus-manager decision. It is disabled by default.
+- Only the application or bus manager should enable general-call reset.
+  It is disabled by default. The direct `generalCallReset()` sends one timed
+  write after command spacing and observes a bounded 3 ms reset wait.
+  OK means the broadcast succeeded and settled. There is no target read.
+  An ACK counts only as transport success and preserves any offline latch.
+  Even a failed write may have reset devices. After a transfer attempt,
+  including a failed settle wait, treat acquisition state as unverified.
+
+SHT3x-DIS v6 (February 2019), §4.9 Table 15, specifies the reset byte
+`0x06` at address `0x00`. NXP UM10204 rev. 7.0 (October 2021), §3.1.13,
+explains that the controller cannot tell which devices acknowledged a
+general call. If your application used a direct broadcast as proof of
+target state, drive `requestEnsureIdle()` to completion as in step 3 or
+require successful `recover()`.
+After broadcasting, recovery validates one addressed status response,
+including CRC and command/checksum diagnostics.
 
 ## Pinning
 

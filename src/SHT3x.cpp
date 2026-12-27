@@ -1672,53 +1672,25 @@ Status SHT3x::generalCallReset() {
     return Status::Error(Err::INVALID_CONFIG, "General call reset disabled");
   }
 
-  const bool startedOffline = (_driverState == DriverState::OFFLINE);
   ScopedOfflineI2cAllowance allowOfflineI2c(_allowOfflineI2c, true);
-  Status result = [&]() -> Status {
-    Status st = _ensureCommandDelay();
-    if (!st.ok()) {
-      return st;
-    }
-
-    uint8_t byte = cmd::GENERAL_CALL_RESET_BYTE;
-    st = _i2cWriteRawAddrTracked(cmd::GENERAL_CALL_ADDR, &byte, 1);
-    if (!st.ok()) {
-      return st;
-    }
-
-    st = _waitMs(RESET_DELAY_MS);
-    if (!st.ok()) {
-      _hardwareStateValid = false;
-      return st;
-    }
-
-    _measurementRequested = false;
-    _measurementReady = false;
-    _hasSample = false;
-    _measurementPhase = JobPhase::IDLE;
-    _lastMeasurementStatus = initialMeasurementStatus();
-    _measurementReadyMs = 0;
-    _mode = Mode::SINGLE_SHOT;
-    _config.mode = Mode::SINGLE_SHOT;
-    _periodicActive = false;
-    _periodicStartMs = 0;
-    _lastFetchMs = 0;
-    _lastFetchValid = false;
-    _periodMs = 0;
-    _sampleTimestampMs = 0;
-    _missedSamples = 0;
-    _missedRemainderMs = 0;
-    _notReadyStartMs = 0;
-    _notReadyStartValid = false;
-    _notReadyCount = 0;
-    _hardwareStateValid = true;
-
-    return Status::Ok();
-  }();
-  if (startedOffline && !result.ok() && !result.inProgress()) {
-    _reassertOfflineLatch();
+  Status st = _ensureCommandDelay();
+  if (!st.ok()) {
+    return st;
   }
-  return result;
+
+  // Any responder can ACK the broadcast. Only count the transfer on success.
+  const uint8_t byte = cmd::GENERAL_CALL_RESET_BYTE;
+  st = _i2cWriteRawAddrTracked(cmd::GENERAL_CALL_ADDR, &byte, 1, false);
+  if (!st.ok()) {
+    return st;
+  }
+
+  _hardwareStateValid = false;
+  st = _waitMs(RESET_DELAY_MS);
+  if (st.ok()) {
+    _setSafeBaseline();
+  }
+  return st;
 }
 
 Status SHT3x::readSerialNumber(uint32_t& serial, ClockStretching stretch) {
@@ -2373,7 +2345,8 @@ Status SHT3x::_admitTrackedI2c() const {
   return Status::Ok();
 }
 
-Status SHT3x::_i2cWriteRawAddrTracked(uint8_t addr, const uint8_t* buf, size_t len) {
+Status SHT3x::_i2cWriteRawAddrTracked(uint8_t addr, const uint8_t* buf, size_t len,
+                                      bool logicalComplete) {
   if (buf == nullptr || len == 0) {
     return Status::Error(Err::INVALID_PARAM, "Invalid I2C buffer");
   }
@@ -2386,7 +2359,7 @@ Status SHT3x::_i2cWriteRawAddrTracked(uint8_t addr, const uint8_t* buf, size_t l
   if (st.code == Err::INVALID_CONFIG || st.code == Err::INVALID_PARAM) {
     return st;
   }
-  return _updateHealth(st);
+  return _updateHealth(st, logicalComplete);
 }
 
 Status SHT3x::_i2cWriteReadTracked(const uint8_t* txBuf, size_t txLen,
@@ -2452,19 +2425,7 @@ Status SHT3x::_i2cWriteReadTrackedAllowNoData(const uint8_t* txBuf, size_t txLen
 
 Status SHT3x::_i2cWriteTracked(const uint8_t* buf, size_t len,
                                bool logicalComplete) {
-  if (buf == nullptr || len == 0) {
-    return Status::Error(Err::INVALID_PARAM, "Invalid I2C buffer");
-  }
-  const Status admission = _admitTrackedI2c();
-  if (!admission.ok()) {
-    return admission;
-  }
-
-  Status st = _i2cWriteRaw(buf, len);
-  if (st.code == Err::INVALID_CONFIG || st.code == Err::INVALID_PARAM) {
-    return st;
-  }
-  return _updateHealth(st, logicalComplete);
+  return _i2cWriteRawAddrTracked(_config.i2cAddress, buf, len, logicalComplete);
 }
 
 Status SHT3x::_offlineStatus() const {

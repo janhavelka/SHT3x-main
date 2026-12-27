@@ -724,6 +724,23 @@ static void captureYield(void* user) {
 }
 
 struct FrameScriptTransport {
+  struct Transfer {
+    uint8_t address;
+    size_t txLen;
+    uint16_t value;
+    size_t rxLen;
+    uint32_t timeoutMs;
+    uint32_t timeMs;
+  };
+  Transfer transfers[8] = {};
+  size_t transferCount = 0;
+
+  void record(Transfer transfer) {
+    if (transferCount < sizeof(transfers) / sizeof(transfers[0])) {
+      transfers[transferCount++] = transfer;
+    }
+  }
+
   uint32_t nowMs = 1000;
   bool freezeClock = false;
   Status writePreflight = Status::Ok();
@@ -731,7 +748,7 @@ struct FrameScriptTransport {
   Status readStatus = Status::Ok();
   uint16_t failCommand = 0;
   Status failCommandStatus = Status::Ok();
-  size_t failCommandOccurrence = 1;
+  size_t failCommandOccurrence = 1;  // Zero fails every occurrence.
   size_t failCommandSeen = 0;
   size_t failReadIndex = 0;
   Status failReadStatus = Status::Ok();
@@ -755,8 +772,6 @@ struct FrameScriptTransport {
 
 static Status frameWrite(uint8_t addr, const uint8_t* data, size_t len,
                          uint32_t timeoutMs, void* user) {
-  (void)addr;
-  (void)timeoutMs;
   auto* ctx = static_cast<FrameScriptTransport*>(user);
   ctx->writes++;
   if (!ctx->writePreflight.ok()) {
@@ -780,9 +795,11 @@ static Status frameWrite(uint8_t addr, const uint8_t* data, size_t len,
       ctx->alertReadRaw = ctx->lastAlertWriteValue;
     }
   }
+  const uint16_t value = (len == 1 && data != nullptr) ? data[0] : command;
+  ctx->record({addr, len, value, 0, timeoutMs, ctx->nowMs});
   if (ctx->failCommand != 0 && command == ctx->failCommand) {
     ctx->failCommandSeen++;
-    if (ctx->failCommandSeen == ctx->failCommandOccurrence) {
+    if (ctx->failCommandOccurrence == 0 || ctx->failCommandSeen == ctx->failCommandOccurrence) {
       return ctx->failCommandStatus;
     }
   }
@@ -798,12 +815,10 @@ static Status frameWrite(uint8_t addr, const uint8_t* data, size_t len,
 static Status frameWriteRead(uint8_t addr, const uint8_t* txData, size_t txLen,
                              uint8_t* rxData, size_t rxLen, uint32_t timeoutMs,
                              void* user) {
-  (void)addr;
   (void)txData;
-  (void)txLen;
-  (void)timeoutMs;
   auto* ctx = static_cast<FrameScriptTransport*>(user);
   ctx->reads++;
+  ctx->record({addr, txLen, 0, rxLen, timeoutMs, ctx->nowMs});
   if (ctx->failReadIndex != 0 && ctx->reads == ctx->failReadIndex) {
     return ctx->failReadStatus;
   }
@@ -873,6 +888,7 @@ static Config makeFrameConfig(FrameScriptTransport& ctx) {
 }
 
 static void clearFrameLog(FrameScriptTransport& ctx) {
+  ctx.transferCount = 0;
   ctx.commandCount = 0;
   ctx.writes = 0;
   ctx.reads = 0;
@@ -5319,6 +5335,250 @@ void test_disable_alerts_second_write_failure_exposes_partial_cache() {
   TEST_ASSERT_EQUAL_UINT32(1u, ctx.reads);
 }
 
+static void assertTransfer(const FrameScriptTransport& ctx, size_t index,
+                           const Config& cfg, uint8_t address, size_t txLen,
+                           uint16_t value, size_t rxLen) {
+  TEST_ASSERT_TRUE(index < ctx.transferCount);
+  const auto& transfer = ctx.transfers[index];
+  TEST_ASSERT_EQUAL_HEX8(address, transfer.address);
+  TEST_ASSERT_EQUAL(txLen, transfer.txLen);
+  TEST_ASSERT_EQUAL_HEX16(value, transfer.value);
+  TEST_ASSERT_EQUAL(rxLen, transfer.rxLen);
+  TEST_ASSERT_EQUAL_UINT32(cfg.i2cTimeoutMs, transfer.timeoutMs);
+}
+
+void test_general_call_ack_preserves_absent_target_health() {
+  for (uint8_t address : {0x44, 0x45}) {
+    for (uint8_t threshold : {1, 5}) {
+      FrameScriptTransport ctx;
+      Config cfg = makeFrameConfig(ctx);
+      cfg.i2cAddress = address;
+      cfg.offlineThreshold = threshold;
+      cfg.allowGeneralCallReset = true;
+      SHT3xDevice device;
+      TEST_ASSERT_TRUE(device.bind(cfg).ok());
+      ctx.failCommand = cmd::CMD_READ_STATUS;
+      ctx.failCommandOccurrence = 0;
+      ctx.failCommandStatus = Status::Error(Err::I2C_NACK_ADDR, "target absent", -44);
+      uint16_t raw = 0;
+      TEST_ASSERT_EQUAL(Err::I2C_NACK_ADDR, device.readStatus(raw).code);
+      TEST_ASSERT_EQUAL(threshold == 1 ? DriverState::OFFLINE : DriverState::DEGRADED,
+                        device.state());
+      const TargetHealth health = targetHealth(device);
+      const uint32_t lastBus = device.lastBusActivityMs();
+      clearFrameLog(ctx);
+
+      TEST_ASSERT_TRUE(device.generalCallReset().ok());
+      TEST_ASSERT_EQUAL(1, ctx.transferCount);
+      assertTransfer(ctx, 0, cfg, 0x00, 1, 0x06, 0);
+      TEST_ASSERT_TRUE(ctx.transfers[0].timeMs - lastBus >= cfg.commandDelayMs);
+      TEST_ASSERT_TRUE(ctx.nowMs - ctx.transfers[0].timeMs >= 3U);
+      TEST_ASSERT_EQUAL_UINT32(ctx.transfers[0].timeMs, device.lastBusActivityMs());
+      TEST_ASSERT_EQUAL_UINT32(1, device.transportSuccess());
+      TEST_ASSERT_EQUAL_UINT32(1, device.transportFailures());
+      assertTargetHealth(health, device);
+      TEST_ASSERT_FALSE(device.hardwareStateValid());
+
+      TEST_ASSERT_EQUAL(Err::DEVICE_NOT_FOUND, device.probe().code);
+      assertTransfer(ctx, 1, cfg, address, 2, cmd::CMD_READ_STATUS, 0);
+      assertTargetHealth(health, device);
+      TEST_ASSERT_FALSE(device.hardwareStateValid());
+      TEST_ASSERT_EQUAL_UINT32(1, device.transportSuccess());
+      TEST_ASSERT_EQUAL_UINT32(1, device.transportFailures());
+      TEST_ASSERT_EQUAL_UINT32(ctx.transfers[0].timeMs, device.lastBusActivityMs());
+      if (threshold == 1) {
+        TEST_ASSERT_EQUAL(Err::BUSY, device.readStatus(raw).code);
+      }
+      TEST_ASSERT_EQUAL(2, ctx.transferCount);
+    }
+  }
+}
+
+void test_general_call_clears_local_sample_but_preserves_restore_plan() {
+  FrameScriptTransport ctx;
+  Config cfg = makeFrameConfig(ctx);
+  cfg.allowGeneralCallReset = true;
+  SHT3xDevice device;
+  TEST_ASSERT_TRUE(device.begin(cfg).ok());
+  TEST_ASSERT_TRUE(device.setHeater(true).ok());
+  TEST_ASSERT_TRUE(device.startPeriodic(PeriodicRate::MPS_2,
+                                        Repeatability::LOW_REPEATABILITY).ok());
+  TEST_ASSERT_TRUE(device.requestMeasurement().inProgress());
+  PollJobResult result;
+  ctx.nowMs += 600U;
+  TEST_ASSERT_TRUE(device.pollJob(ctx.nowMs, 1, result).inProgress());
+  ctx.nowMs += cfg.commandDelayMs;
+  TEST_ASSERT_TRUE(device.pollJob(ctx.nowMs, 1, result).ok());
+  TEST_ASSERT_TRUE(device.measurementReady() && device.hasSample());
+  TEST_ASSERT_TRUE(device.hardwareStateValid() && device.isPeriodicActive());
+  TEST_ASSERT_EQUAL(DriverState::READY, device.state());
+  const CachedSettings plan = device.getCachedSettings();
+  const TargetHealth health = targetHealth(device);
+  clearFrameLog(ctx);
+
+  TEST_ASSERT_TRUE(device.generalCallReset().ok());
+  TEST_ASSERT_EQUAL(1, ctx.transferCount);
+  assertTransfer(ctx, 0, cfg, 0x00, 1, 0x06, 0);
+  TEST_ASSERT_FALSE(device.hardwareStateValid());
+  TEST_ASSERT_FALSE(device.isPeriodicActive());
+  TEST_ASSERT_EQUAL(Mode::SINGLE_SHOT, device.getConfig().mode);
+  TEST_ASSERT_FALSE(device.measurementPending());
+  TEST_ASSERT_FALSE(device.measurementReady());
+  TEST_ASSERT_FALSE(device.hasSample());
+  TEST_ASSERT_EQUAL_UINT32(0, device.sampleTimestampMs());
+  assertRestorePlan(plan, device);
+  assertTargetHealth(health, device);
+}
+
+void test_general_call_rejections_do_not_reset_the_driver() {
+  FrameScriptTransport ctx;
+  Config cfg = makeFrameConfig(ctx);
+  SHT3xDevice device;
+  TEST_ASSERT_EQUAL(Err::NOT_INITIALIZED, device.generalCallReset().code);
+  TEST_ASSERT_TRUE(device.bind(cfg).ok());
+  TEST_ASSERT_EQUAL(Err::INVALID_CONFIG, device.generalCallReset().code);
+  TEST_ASSERT_EQUAL_UINT32(0, ctx.writes + ctx.reads);
+
+  cfg.allowGeneralCallReset = true;
+  TEST_ASSERT_TRUE(device.begin(cfg).ok());
+  TEST_ASSERT_TRUE(device.startArt().ok());
+  const TargetHealth health = targetHealth(device);
+  const uint32_t lastBus = device.lastBusActivityMs();
+  const uint32_t successes = device.transportSuccess();
+  clearFrameLog(ctx);
+  TEST_ASSERT_TRUE(device.requestMeasurement().inProgress());
+  TEST_ASSERT_EQUAL(Err::BUSY, device.generalCallReset().code);
+  TEST_ASSERT_TRUE(device.measurementPending());
+  PollJobResult result;
+  TEST_ASSERT_EQUAL(Err::CANCELLED, device.cancelJob(CancelReason::REQUESTED, result).code);
+  ctx.freezeClock = true;
+  TEST_ASSERT_EQUAL(Err::TIMEOUT, device.generalCallReset().code);
+  TEST_ASSERT_EQUAL_UINT32(0, ctx.writes + ctx.reads);
+  ctx.freezeClock = false;
+  ctx.writePreflight = Status::Error(Err::INVALID_PARAM, "address unsupported");
+  TEST_ASSERT_EQUAL(Err::INVALID_PARAM, device.generalCallReset().code);
+  TEST_ASSERT_EQUAL_UINT32(1, ctx.writes);
+  TEST_ASSERT_EQUAL(0, ctx.transferCount);
+  TEST_ASSERT_TRUE(device.hardwareStateValid() && device.isPeriodicActive());
+  TEST_ASSERT_EQUAL_UINT32(lastBus, device.lastBusActivityMs());
+  TEST_ASSERT_EQUAL_UINT32(successes, device.transportSuccess());
+  TEST_ASSERT_EQUAL_UINT32(0, device.transportFailures());
+  assertTargetHealth(health, device);
+}
+
+void test_general_call_write_failure_counts_once() {
+  for (Err error : {Err::I2C_NACK_ADDR, Err::I2C_TIMEOUT}) {
+    FrameScriptTransport ctx;
+    Config cfg = makeFrameConfig(ctx);
+    cfg.allowGeneralCallReset = true;
+    SHT3xDevice device;
+    TEST_ASSERT_TRUE(device.begin(cfg).ok());
+    TEST_ASSERT_TRUE(device.startArt().ok());
+    const uint32_t successes = device.totalSuccess();
+    clearFrameLog(ctx);
+    ctx.writeStatus = Status::Error(error, "broadcast failed", -61);
+    const Status st = device.generalCallReset();
+    TEST_ASSERT_EQUAL(error, st.code);
+    TEST_ASSERT_EQUAL_INT32(-61, st.detail);
+    TEST_ASSERT_EQUAL(1, ctx.transferCount);
+    assertTransfer(ctx, 0, cfg, 0x00, 1, 0x06, 0);
+    TEST_ASSERT_FALSE(device.hardwareStateValid());
+    TEST_ASSERT_TRUE(device.isPeriodicActive());
+    TEST_ASSERT_EQUAL_UINT32(successes, device.totalSuccess());
+    TEST_ASSERT_EQUAL_UINT32(1, device.totalFailures());
+    TEST_ASSERT_EQUAL_UINT32(1, device.transportFailures());
+    TEST_ASSERT_EQUAL_UINT8(1, device.consecutiveFailures());
+    TEST_ASSERT_EQUAL(DriverState::DEGRADED, device.state());
+    TEST_ASSERT_EQUAL(error, device.lastError().code);
+    TEST_ASSERT_EQUAL_INT32(-61, device.lastError().detail);
+  }
+}
+
+void test_general_call_settle_timeout_invalidates_without_logical_success() {
+  FrameScriptTransport ctx;
+  Config cfg = makeFrameConfig(ctx);
+  cfg.allowGeneralCallReset = true;
+  SHT3xDevice device;
+  TEST_ASSERT_TRUE(device.begin(cfg).ok());
+  TEST_ASSERT_TRUE(device.startArt().ok());
+  const TargetHealth health = targetHealth(device);
+  const uint32_t successes = device.transportSuccess();
+  clearFrameLog(ctx);
+  ctx.nowMs += cfg.commandDelayMs;
+  ctx.freezeClock = true;
+  const Status st = device.generalCallReset();
+  TEST_ASSERT_EQUAL(Err::TIMEOUT, st.code);
+  TEST_ASSERT_EQUAL_STRING("Wait timeout", st.msg);
+  TEST_ASSERT_EQUAL(1, ctx.transferCount);
+  assertTransfer(ctx, 0, cfg, 0x00, 1, 0x06, 0);
+  TEST_ASSERT_FALSE(device.hardwareStateValid());
+  TEST_ASSERT_TRUE(device.isPeriodicActive());
+  TEST_ASSERT_EQUAL_UINT32(successes + 1U, device.transportSuccess());
+  TEST_ASSERT_EQUAL_UINT32(0, device.transportFailures());
+  assertTargetHealth(health, device);
+}
+
+void test_recover_general_call_requires_valid_target_status() {
+  for (Err expected : {Err::I2C_NACK_ADDR, Err::CRC_MISMATCH, Err::COMMAND_FAILED,
+                       Err::WRITE_CRC_ERROR, Err::OK}) {
+    FrameScriptTransport ctx;
+    Config cfg = makeFrameConfig(ctx);
+    cfg.i2cAddress = 0x45;
+    cfg.allowGeneralCallReset = true;
+    cfg.recoverUseBusReset = false;
+    cfg.recoverUseSoftReset = false;
+    cfg.recoverUseHardReset = false;
+    cfg.offlineThreshold = 1;
+    SHT3xDevice device;
+    TEST_ASSERT_TRUE(device.bind(cfg).ok());
+    ctx.failCommand = cmd::CMD_READ_STATUS;
+    ctx.failCommandStatus = Status::Error(Err::I2C_NACK_ADDR, "absent", -62);
+    uint16_t raw = 0;
+    TEST_ASSERT_EQUAL(Err::I2C_NACK_ADDR, device.readStatus(raw).code);
+    TEST_ASSERT_EQUAL(DriverState::OFFLINE, device.state());
+    const uint32_t failures = device.totalFailures();
+    const uint32_t transportFailures = device.transportFailures();
+    clearFrameLog(ctx);
+
+    // Fail the opening addressed probe. Only the final probe can succeed.
+    const bool absent = expected == Err::I2C_NACK_ADDR;
+    ctx.failCommandOccurrence = absent ? 0 : 1;
+    ctx.corruptStatusCrc = expected == Err::CRC_MISMATCH;
+    if (expected == Err::COMMAND_FAILED) ctx.statusRaw = cmd::STATUS_COMMAND_ERROR;
+    if (expected == Err::WRITE_CRC_ERROR) ctx.statusRaw = cmd::STATUS_WRITE_CRC_ERROR;
+    const Status st = device.recover();
+    TEST_ASSERT_EQUAL(expected, st.code);
+    TEST_ASSERT_EQUAL_INT32(absent ? -62 : 0, st.detail);
+    TEST_ASSERT_EQUAL(absent ? 3 : 4, ctx.transferCount);
+    assertTransfer(ctx, 0, cfg, 0x45, 2, cmd::CMD_READ_STATUS, 0);
+    assertTransfer(ctx, 1, cfg, 0x00, 1, 0x06, 0);
+    assertTransfer(ctx, 2, cfg, 0x45, 2, cmd::CMD_READ_STATUS, 0);
+    if (!absent) {
+      assertTransfer(ctx, 3, cfg, 0x45, 0, 0, 3);
+    }
+    TEST_ASSERT_EQUAL_UINT32(absent ? 1 : 3, device.transportSuccess());
+    TEST_ASSERT_EQUAL_UINT32(transportFailures + (absent ? 2 : 1), device.transportFailures());
+    TEST_ASSERT_EQUAL_UINT32(st.ok() ? 1 : 0, device.totalSuccess());
+    TEST_ASSERT_EQUAL_UINT32(failures + (st.ok() ? 1 : 2), device.totalFailures());
+    TEST_ASSERT_EQUAL_UINT32(isProtocolError(expected) ? 1 : 0, device.protocolFailures());
+    TEST_ASSERT_EQUAL(st.ok() ? DriverState::READY : DriverState::OFFLINE, device.state());
+    TEST_ASSERT_EQUAL(st.ok(), device.hardwareStateValid());
+    TEST_ASSERT_FALSE(device.isPeriodicActive());
+  }
+}
+
+void test_recover_without_opt_in_never_broadcasts() {
+  FrameScriptTransport ctx;
+  Config cfg = makeFrameConfig(ctx);
+  cfg.recoverUseSoftReset = false;
+  SHT3xDevice device;
+  TEST_ASSERT_TRUE(device.bind(cfg).ok());
+  ctx.writeStatus = Status::Error(Err::I2C_NACK_ADDR, "absent");
+  TEST_ASSERT_EQUAL(Err::I2C_NACK_ADDR, device.recover().code);
+  TEST_ASSERT_EQUAL(1, ctx.transferCount);
+  assertTransfer(ctx, 0, cfg, 0x44, 2, cmd::CMD_READ_STATUS, 0);
+}
+
 void test_public_recover_bus_reset_failure_preserves_precise_status() {
   FrameScriptTransport ctx;
   SHT3xDevice device;
@@ -6142,6 +6402,13 @@ int main(int argc, char** argv) {
   RUN_TEST(test_alert_limit_write_status_verification_failure_does_not_update_cache);
   RUN_TEST(test_write_alert_limit_uses_app_note_encoder_vectors);
   RUN_TEST(test_disable_alerts_second_write_failure_exposes_partial_cache);
+  RUN_TEST(test_general_call_ack_preserves_absent_target_health);
+  RUN_TEST(test_general_call_clears_local_sample_but_preserves_restore_plan);
+  RUN_TEST(test_general_call_rejections_do_not_reset_the_driver);
+  RUN_TEST(test_general_call_write_failure_counts_once);
+  RUN_TEST(test_general_call_settle_timeout_invalidates_without_logical_success);
+  RUN_TEST(test_recover_general_call_requires_valid_target_status);
+  RUN_TEST(test_recover_without_opt_in_never_broadcasts);
   RUN_TEST(test_public_recover_bus_reset_failure_preserves_precise_status);
   RUN_TEST(test_recover_unknown_state_requires_reset_proof);
   RUN_TEST(test_set_mode_to_current_mode_commits_restore_plan);

@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Corrected the status snapshot and CLI interruption flags when command
   spacing, the offline latch or adapter preflight prevents a Break transfer.
+- A general-call reset ACK now counts only as transport success and leaves
+  target health and the offline latch intact. Callers relying on verification
+  must complete an ensure-idle job or recover successfully after broadcasting.
 
 ### Changed
 
