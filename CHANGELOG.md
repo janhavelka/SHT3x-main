@@ -16,11 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   must complete an ensure-idle job or recover successfully after broadcasting.
 - Preserved the driver's unsupported read-header NACK reason and detail in
   both `lastError()` and `lastMeasurementStatus()`.
+- Preserved measurement preflight diagnostics and status read errors
+  across a restart when the adapter reuses its message buffer.
 
 ### Changed
 
 - Clarified heater use for plausibility checks, the historical timing guards
   and the operator and target metadata needed for hardware evidence.
+- Clarified skipped status steps, transport health counters and recovery
+  timing budgets.
 - Described how to carry a sensor validation fix into each integration.
 - Unified author, copyright and contact metadata: THYMOS Solution s.r.o., Jan Havelka, info@thymos.cz.
 - Clarified agent ownership, one branch per promptset, and automatic commit/push of verified work chunks.

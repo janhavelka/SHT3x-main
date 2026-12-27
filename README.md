@@ -377,7 +377,12 @@ zero I2C. The new value is visible immediately through `getRepeatability()`,
 - Expected periodic not-ready handling does not count as a failure. Validation errors and pre-bind setup problems do not transition the driver into `DEGRADED` or `OFFLINE`.
 - `totalSuccess()`/`totalFailures()` and `consecutiveFailures()` describe complete logical operations. A CRC/checksum failure or sensor-reported command rejection is one logical failure and participates in `DEGRADED`/`OFFLINE` health, but increments `protocolFailures()` rather than `transportFailures()`.
 - A general-call ACK updates bus activity and `transportSuccess()` only. It leaves the target's logical counters, timestamps, last error and health state unchanged. A failed transfer counts once in each of `transportFailures()` and `totalFailures()`.
-- `transportSuccess()`/`transportFailures()` count physical callbacks. Periodic no-data observations are excluded: `totalNotReady()` counts proven read-header NACKs, while `totalInferredNotReady()` counts bounded generic read errors inferred as no-data when the adapter cannot prove a NACK. All counters saturate.
+- `transportSuccess()` and `transportFailures()` count tracked transfers.
+  Raw `probe()` and callback preflight rejections affect neither counter nor
+  `lastBusActivityMs()`. Periodic no-data observations update bus activity
+  and have separate counters. `totalNotReady()` counts proven read-header
+  NACKs and `totalInferredNotReady()` counts bounded retries inferred from
+  generic read errors. All counters saturate.
 
 ### ALERT and Status Register
 
@@ -401,11 +406,15 @@ the current conversion cadence. Timing restarts from the restore point. Inspect
 helper returns an error. `BUSY` alone cannot identify the failed step.
 `modeInterrupted` means the Break transfer was attempted. A transport timeout
 can leave the physical effect uncertain. A blocked or preflight-rejected
-write leaves `modeInterrupted=false` and `restored=true` because no restart
+Break leaves `modeInterrupted=false` and `restored=true` because no restart
 was needed. After an attempted Break, `restored` requires a successful restart.
-`finalMode` reports the local driver mode and `statusValid` records whether
-the status read succeeded. If the read and restart both fail, the helper
-returns the restart failure. Inspect `statusReadStatus` for the read failure.
+If the stop fails, the read and restart are skipped. Their step results
+remain `UNSUPPORTED` and `OK` respectively. If the read and restart both
+fail, the helper returns the restart failure.
+
+An unbound driver or active job reports the rejection in `statusReadStatus`
+and leaves both mode fields at their defaults. Otherwise `finalMode` reports
+the local driver mode. Use the register only when `statusValid` is true.
 
 `readSettings()` remains non-disruptive. If it cannot read status, it sets
 `statusValid=false` and records the exact reason in
@@ -510,18 +519,17 @@ Legacy command-spacing/reset waits use deadline and stall guards plus
 `cooperativeYield`; they are not used by the owner-safe wait phases. The driver
 has no unbounded retry loop and performs no steady-state heap allocation.
 
-A callback count is only half a bound. The wall clock an RTOS integrator has to
-budget for is:
+Include command spacing and settle waits when budgeting synchronous work.
 
 ```text
-worst case = (I2C callbacks x i2cTimeoutMs) + the listed waits
-           + your own busReset/hardReset callback time
+time budget = (I2C callbacks x i2cTimeoutMs) + command spacing + settle waits
+            + your own busReset/hardReset callback time
 ```
 
-With the default `i2cTimeoutMs = 50` and every recovery rung enabled, that is
-roughly 0.66 s for `recover()` and 1.45 s for `resetAndRestore()`. The driver
-does not bound the application's `busReset`/`hardReset` callbacks at all. Owner
-tasks with a short tick or a watchdog should stay on `requestEnsureIdle()`.
+With the default `i2cTimeoutMs = 50` and every recovery rung enabled,
+the I2C callbacks alone can take up to 650 ms for `recover()` and 1450 ms
+for `resetAndRestore()`. The application must bound its reset callbacks.
+Owner tasks with a short tick or a watchdog should use `requestEnsureIdle()`.
 
 ### Public API Transaction and Latency Summary
 
@@ -559,7 +567,7 @@ because the vendor requirement is command-to-next-command spacing.
 | `softReset()` | Soft-reset command | command spacing + write timeout + 3 ms reset wait | Blocked while periodic/ART is active. Success clears pending measurement/sample state and leaves local mode as single-shot. |
 | `generalCallReset()` | 1 write of `0x06` to `0x00`, no target read | command spacing + write timeout + 3 ms reset wait | OK means the broadcast succeeded and settled. Clears local samples and measurement state, selects single-shot and retains the restore plan. Target state remains unverified. |
 | `interfaceReset()` | Application callback only | bounded by callback contract | Callback must implement the SCL sequence and return a `Status`; every attempt invalidates verified state and starts tIDLE, even on failure. |
-| `recover()` | 2–15 callbacks maximum when every ladder option is enabled (at most 13 I2C callbacks plus interface/hard-reset callbacks) | Each enabled reset wait is bounded; no retry loop | A probe can short-circuit only when hardware state was already verified idle. Unknown state requires Break+soft reset or a hard/general-call reset plus validated status; interface reset alone proves only communication. Use `requestEnsureIdle()` for owner-safe startup/reconciliation. |
+| `recover()` | Up to 13 I2C callbacks and one call each to `busReset` and `hardReset` | Command spacing and bounded Break/reset waits | A probe can short-circuit only when hardware state was already verified idle. Unknown state requires Break and soft reset or a hard/general-call reset followed by validated status. Interface reset alone proves only communication. |
 | `resetToDefaults()` | Recovery bound plus 1 soft-reset callback | Same finite ladder, then command spacing + write timeout + 3 ms reset wait | Always performs a physical soft reset after recovery before committing local defaults. Failure after an admitted attempt begins can leave partial/indeterminate physical state; the restore cache is unchanged and `hardwareStateValid()` is false. Precondition/backoff rejections preserve state. |
 | `resetAndRestore()` | Recovery bound; restore adds at most 16 I2C callbacks | Same finite ladder plus fixed restore plan (three-callback heater verification + up to four three-callback alert writes + optional acquisition start) | Partial restore is reported and invalidates verified hardware state. |
 
@@ -579,11 +587,11 @@ terminal identity must be consumed; `end()` emits no result.
 
 `recover()` performs one tracked status probe, then a configurable ladder, and
 leaves a single-shot local baseline on success. The opening probe is skipped
-while periodic/ART acquisition is running, because Fetch Data is the only
-documented readout in that mode and Break has to run first anyway:
+while periodic/ART acquisition is running because Fetch Data is the only
+documented readout in that mode. The enabled steps run in this order.
 
 1. Interface/bus reset (`busReset` callback), then probe
-2. Soft reset, then probe
+2. Break if idle state is unverified, then soft reset and probe
 3. Hard reset (`hardReset` callback), then probe
 4. General call reset (only if `allowGeneralCallReset` is `true`), then probe
 
@@ -760,9 +768,11 @@ if (status.statusValid) {
                 status.status.raw);
 }
 if (!st.ok()) {
-  Serial.printf("status=%d restore=%d\n",
+  Serial.printf("stop=%d status=%d restore=%d modeInterrupted=%d restored=%d\n",
+                static_cast<int>(status.stopStatus.code),
                 static_cast<int>(status.statusReadStatus.code),
-                static_cast<int>(status.restoreStatus.code));
+                static_cast<int>(status.restoreStatus.code),
+                status.modeInterrupted, status.restored);
 }
 ```
 

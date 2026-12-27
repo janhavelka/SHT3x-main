@@ -159,6 +159,10 @@ static Status statusDiagnosticFailure(uint16_t raw) {
 
 static constexpr char READ_HEADER_NACK_UNSUPPORTED[] = "Read-header NACK unsupported";
 
+static bool isPreflightRejection(Err code) {
+  return code == Err::INVALID_CONFIG || code == Err::INVALID_PARAM;
+}
+
 static Status stableStatus(const Status& st) {
   if (st.ok()) {
     return Status::Ok();
@@ -166,6 +170,8 @@ static Status stableStatus(const Status& st) {
 
   const char* message = "Transport error";
   switch (st.code) {
+    case Err::INVALID_CONFIG: message = "Invalid I2C configuration"; break;
+    case Err::INVALID_PARAM: message = "Invalid I2C parameter"; break;
     case Err::I2C_ERROR:
       // Recognize only our own diagnostic without reading callback-owned text.
       message = st.msg == READ_HEADER_NACK_UNSUPPORTED
@@ -436,7 +442,10 @@ Status SHT3x::pollJob(uint32_t nowMs, uint8_t maxInstructions, PollJobResult& re
                                  : _effectForPhase(phase, ambiguous);
 
     if (type == JobType::MEASUREMENT) {
-      _lastMeasurementStatus = isTransportError(st.code) ? stableStatus(st) : st;
+      // Preflight rejections also carry callback-owned text. Local failures
+      // and the driver's own frame CRC diagnostics already have static text.
+      const bool callbackFailure = result.instructionsUsed != 0 && !consumedInvalidMeasurement;
+      _lastMeasurementStatus = callbackFailure ? stableStatus(st) : st;
       _measurementReady = false;
       _measurementRequested = false;
     }
@@ -1480,18 +1489,19 @@ Status SHT3x::readStatusWithModeRestore(StatusReadSnapshot& out) {
   }
 
   uint16_t raw = 0;
-  Status stStatus = _readStatusRaw(raw, true);
-  out.statusReadStatus = stStatus;
-  if (stStatus.ok()) {
+  const Status read = _readStatusRaw(raw, true);
+  // The restart callback can reuse the adapter's diagnostic buffer.
+  out.statusReadStatus = isTransportError(read.code) || isPreflightRejection(read.code)
+      ? stableStatus(read) : read;
+  if (read.ok()) {
     _parseStatusRegister(raw, out.status);
     out.statusValid = true;
   }
 
   {
     ScopedOfflineI2cAllowance allowOfflineI2c(_allowOfflineI2c, true);
-    const Status stRestore = (initialMode == Mode::ART)
-        ? _enterPeriodic(initialRate, initialRepeatability, true)
-        : _enterPeriodic(initialRate, initialRepeatability, false);
+    const Status stRestore = _enterPeriodic(initialRate, initialRepeatability,
+                                            initialMode == Mode::ART);
     out.restoreStatus = stRestore;
     out.finalMode = _mode;
     out.restored = stRestore.ok() && _periodicActive && _mode == initialMode;
@@ -1499,10 +1509,7 @@ Status SHT3x::readStatusWithModeRestore(StatusReadSnapshot& out) {
       return stRestore;
     }
   }
-  if (!stStatus.ok()) {
-    return stStatus;
-  }
-  return Status::Ok();
+  return out.statusReadStatus;
 }
 
 Status SHT3x::clearStatus() {
@@ -2362,7 +2369,7 @@ Status SHT3x::_i2cWriteRawAddrTracked(uint8_t addr, const uint8_t* buf, size_t l
   }
 
   Status st = _i2cWriteRawAddr(addr, buf, len);
-  if (st.code == Err::INVALID_CONFIG || st.code == Err::INVALID_PARAM) {
+  if (isPreflightRejection(st.code)) {
     return st;
   }
   return _updateHealth(st, logicalComplete);
@@ -2380,7 +2387,7 @@ Status SHT3x::_i2cWriteReadTracked(const uint8_t* txBuf, size_t txLen,
   }
 
   Status st = _i2cWriteReadRaw(txBuf, txLen, rxBuf, rxLen);
-  if (st.code == Err::INVALID_CONFIG || st.code == Err::INVALID_PARAM) {
+  if (isPreflightRejection(st.code)) {
     return st;
   }
   return _updateHealth(st, logicalComplete);
@@ -2402,7 +2409,7 @@ Status SHT3x::_i2cWriteReadTrackedAllowNoData(const uint8_t* txBuf, size_t txLen
   }
 
   Status st = _i2cWriteReadRaw(txBuf, txLen, rxBuf, rxLen);
-  if (st.code == Err::INVALID_CONFIG || st.code == Err::INVALID_PARAM) {
+  if (isPreflightRejection(st.code)) {
     return st;
   }
   const bool readOnly = txLen == 0U && rxLen > 0U;

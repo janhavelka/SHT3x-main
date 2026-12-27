@@ -161,13 +161,15 @@ struct SettingsSnapshot {
   bool hardwareStateValid = false;                            ///< True when typed reconciliation verified acquisition state
 };
 
-/// Result for status reads that may temporarily stop periodic/ART acquisition
+/// Result for status reads that may temporarily stop periodic/ART acquisition.
+/// An unbound driver or active job leaves both modes at their defaults and
+/// reports the rejection in statusReadStatus before attempting any step.
 struct StatusReadSnapshot {
   StatusRegister status = {};                                 ///< Parsed status register when statusValid is true
   bool statusValid = false;                                   ///< True if the status read succeeded
-  Status stopStatus = Status::Ok();                           ///< Break/stop result; OK when no stop was needed or stop succeeded
-  Status statusReadStatus = Status::Error(Err::UNSUPPORTED, "Status not read"); ///< Result of status read step
-  Status restoreStatus = Status::Ok();                        ///< Restore result; OK when no restore was needed or restore succeeded
+  Status stopStatus = Status::Ok();                           ///< Break and settle result, OK if skipped
+  Status statusReadStatus = Status::Error(Err::UNSUPPORTED, "Status not read"); ///< Read result or admission error, UNSUPPORTED after a failed stop
+  Status restoreStatus = Status::Ok();                        ///< Restart result, OK if skipped. Check restored for the outcome.
   Mode initialMode = Mode::SINGLE_SHOT;                       ///< Mode observed before the operation
   Mode finalMode = Mode::SINGLE_SHOT;                         ///< Mode after all attempted steps
   bool modeInterrupted = false;                               ///< Break transfer attempted. On failure the physical effect may be uncertain.
@@ -343,9 +345,9 @@ public:
   Status probe();
 
   /// Run the manual communication recovery ladder after bind()/begin().
-  /// @note May run multiple bounded transactions through the configured
-  ///       recovery ladder and is destructive to pending measurement/acquisition
-  ///       state. On success the driver is left in safe SINGLE_SHOT idle mode.
+  /// @note The full ladder uses at most 13 I2C callbacks and one call each
+  ///       to busReset and hardReset. Recovery can discard measurement and
+  ///       acquisition state. Success leaves the driver idle in SINGLE_SHOT.
   ///       When hardware state is unverified, a successful status probe proves
   ///       communication only; success then requires a Break/reset sequence or
   ///       a successful hard/general-call reset followed by validated status.
@@ -432,9 +434,9 @@ public:
   uint32_t lastErrorMs() const { return _lastErrorMs; }
 
   /// Timestamp of last tracked I2C attempt after bind()/begin().
-  /// @note Includes successes, failures, and proven or inferred periodic
-  ///       no-data observations.
-  /// @return Millisecond timestamp, or 0 when no tracked callback was attempted.
+  /// @note Includes broadcasts and proven or inferred periodic no-data
+  ///       observations. Excludes raw probe() and callback preflight rejections.
+  /// @return Millisecond timestamp, or 0 before the first tracked transfer.
   uint32_t lastBusActivityMs() const { return _lastBusActivityMs; }
 
   /// Most recent failed tracked logical-operation status.
@@ -461,9 +463,9 @@ public:
   /// @return Saturating successful-callback count.
   uint32_t transportSuccess() const { return _transportSuccess; }
 
-  /// Total failed transport callbacks.
-  /// @note Proven and inferred periodic no-data observations are excluded and
-  ///       counted by totalNotReady() or totalInferredNotReady().
+  /// Total failed tracked transfers, including failed broadcasts.
+  /// @note Excludes probe(), preflight rejections and periodic no-data events.
+  ///       See totalNotReady() and totalInferredNotReady() for the latter.
   /// @return Saturating failed-callback count.
   uint32_t transportFailures() const { return _transportFailures; }
 
@@ -515,6 +517,8 @@ public:
   bool hasSample() const { return _hasSample; }
 
   /// Most recent measurement-path result from request, tick, pollJob, or readout.
+  /// @note Cached failures preserve the reported measurement code and detail
+  ///       with driver-owned text.
   /// @return Cached measurement-path status.
   Status lastMeasurementStatus() const { return _lastMeasurementStatus; }
 
@@ -755,16 +759,15 @@ public:
 
   /// Read status, breaking and restoring periodic/ART mode when needed.
   /// @note In periodic/ART mode this attempts Break, a status command and
-  ///       read, then a restart (at most four transport callbacks). Break
-  ///       interrupts acquisition cadence. A refusal before transfer leaves
-  ///       modeInterrupted false and restored true. An attempted Break can
-  ///       have an uncertain effect on failure. Inspect stopStatus,
-  ///       statusReadStatus and restoreStatus to locate the failure. statusValid is
-  ///       true only when the status read step succeeded; restored is true only
-  ///       when no restore was needed or the previous periodic/ART mode was
-  ///       restarted successfully. If both status read and restore fail, the
-  ///       top-level return reports restoreStatus; inspect statusReadStatus for
-  ///       the earlier status-read failure.
+  ///       read, then a restart (at most four transport callbacks). An accepted
+  ///       Break interrupts cadence. A refusal before the Break transfer
+  ///       leaves modeInterrupted false and restored true. An attempted Break can
+  ///       have an uncertain effect on failure. BUSY alone cannot identify
+  ///       the failed step. Inspect stopStatus, statusReadStatus and restoreStatus.
+  ///       Check statusValid before using the register and restored before
+  ///       assuming acquisition resumed. The driver preserves read errors with
+  ///       stable text across restart. If both steps fail, the restart error
+  ///       takes precedence.
   /// @param[out] out Receives stop/read/restore provenance and decoded status.
   /// @return OK when status was read and the original mode is established, or
   ///         the failing stop/read/restore status.
@@ -818,7 +821,7 @@ public:
   Status interfaceReset();
 
   /// General call reset (bus-wide).
-  /// @note Resets every supporting device on the bus and is therefore an
+  /// @note May reset every supporting device on the bus and is therefore an
   ///       application/bus-manager decision guarded by Config::allowGeneralCallReset.
   ///       Disabled by default. Allows one timed write even while OFFLINE,
   ///       with command spacing and a bounded 3 ms reset wait. No target read.

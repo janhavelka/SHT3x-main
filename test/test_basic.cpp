@@ -2912,7 +2912,7 @@ static void checkBlockedBreak(SHT3xDevice& device, FrameScriptTransport& ctx,
   TEST_ASSERT_EQUAL(error, st.code);
   TEST_ASSERT_EQUAL_UINT32(callbacks, ctx.writes);
   TEST_ASSERT_EQUAL_UINT32(0, ctx.reads);
-  TEST_ASSERT_EQUAL(0, ctx.commandCount);
+  TEST_ASSERT_EQUAL(0, ctx.transferCount);
   TEST_ASSERT_TRUE(device.isPeriodicActive());
   TEST_ASSERT_EQUAL(verified, device.hardwareStateValid());
   TEST_ASSERT_EQUAL_UINT32(writesOk, device.transportSuccess());
@@ -2945,6 +2945,38 @@ static void failFetchJobs(SHT3xDevice& device, FrameScriptTransport& ctx,
     TEST_ASSERT_EQUAL_UINT32(0, ctx.reads);
   }
   TEST_ASSERT_EQUAL(DriverState::OFFLINE, device.state());
+}
+
+void test_status_restore_skips_break_when_unbound_idle_or_busy() {
+  FrameScriptTransport ctx;
+  SHT3xDevice device;
+  StatusReadSnapshot snap;
+  TEST_ASSERT_EQUAL(Err::NOT_INITIALIZED, device.readStatusWithModeRestore(snap).code);
+  TEST_ASSERT_EQUAL(Err::NOT_INITIALIZED, snap.statusReadStatus.code);
+  TEST_ASSERT_FALSE(snap.modeInterrupted || snap.statusValid);
+  TEST_ASSERT_TRUE(snap.restored);
+
+  TEST_ASSERT_TRUE(device.bind(makeFrameConfig(ctx)).ok());
+  TEST_ASSERT_TRUE(device.readStatusWithModeRestore(snap).ok());
+  TEST_ASSERT_TRUE(snap.statusValid && snap.restored);
+  TEST_ASSERT_FALSE(snap.modeInterrupted);
+  TEST_ASSERT_EQUAL_UINT32(1, ctx.writes);
+  TEST_ASSERT_EQUAL_UINT16(cmd::CMD_READ_STATUS, ctx.lastCommand);
+  TEST_ASSERT_EQUAL_UINT32(1, ctx.reads);
+
+  TEST_ASSERT_TRUE(device.startArt().ok());
+  TEST_ASSERT_TRUE(device.requestMeasurement().inProgress());
+  clearFrameLog(ctx);
+  TEST_ASSERT_EQUAL(Err::BUSY, device.readStatusWithModeRestore(snap).code);
+  TEST_ASSERT_EQUAL(Err::BUSY, snap.statusReadStatus.code);
+  TEST_ASSERT_EQUAL(Mode::SINGLE_SHOT, snap.initialMode);
+  TEST_ASSERT_EQUAL(Mode::SINGLE_SHOT, snap.finalMode);
+  TEST_ASSERT_EQUAL(Mode::ART, device.getConfig().mode);
+  TEST_ASSERT_TRUE(snap.stopStatus.ok() && snap.restoreStatus.ok());
+  TEST_ASSERT_FALSE(snap.modeInterrupted || snap.statusValid);
+  TEST_ASSERT_TRUE(snap.restored);
+  TEST_ASSERT_TRUE(device.isPeriodicActive() && device.measurementPending());
+  TEST_ASSERT_EQUAL_UINT32(0, ctx.writes + ctx.reads);
 }
 
 void test_status_restore_offline_latch_never_attempts_break() {
@@ -3104,20 +3136,34 @@ void test_status_with_mode_restore_status_read_failure_restores_periodic() {
   FrameScriptTransport ctx;
   SHT3xDevice device;
   Config cfg = makeFrameConfig(ctx);
+  static char message[] = "read timeout";
+  cfg.i2cWrite = [](uint8_t addr, const uint8_t* data, size_t len,
+                    uint32_t timeoutMs, void* user) {
+    // The restart reuses the adapter's diagnostic buffer before the caller returns.
+    if (static_cast<FrameScriptTransport*>(user)->reads != 0) {
+      message[0] = 'X';
+    }
+    return frameWrite(addr, data, len, timeoutMs, user);
+  };
   Status st = device.begin(cfg);
   TEST_ASSERT_TRUE_MESSAGE(st.ok(), st.msg);
   st = device.startPeriodic(PeriodicRate::MPS_1, Repeatability::HIGH_REPEATABILITY);
   TEST_ASSERT_TRUE_MESSAGE(st.ok(), st.msg);
 
-  ctx.readStatus = Status::Error(Err::I2C_TIMEOUT, "status read timeout", -42);
+  message[0] = 'r';
+  ctx.readStatus = Status::Error(Err::I2C_TIMEOUT, message, -42);
   clearFrameLog(ctx);
 
   StatusReadSnapshot snap;
   st = device.readStatusWithModeRestore(snap);
   TEST_ASSERT_EQUAL(Err::I2C_TIMEOUT, st.code);
   TEST_ASSERT_EQUAL_INT32(-42, st.detail);
+  TEST_ASSERT_EQUAL_CHAR('X', message[0]);
+  TEST_ASSERT_EQUAL_STRING("I2C timeout", st.msg);
   TEST_ASSERT_FALSE(snap.statusValid);
   TEST_ASSERT_EQUAL(Err::I2C_TIMEOUT, snap.statusReadStatus.code);
+  TEST_ASSERT_EQUAL_INT32(-42, snap.statusReadStatus.detail);
+  TEST_ASSERT_EQUAL_STRING("I2C timeout", snap.statusReadStatus.msg);
   TEST_ASSERT_TRUE(snap.restoreStatus.ok());
   TEST_ASSERT_TRUE(snap.restored);
   TEST_ASSERT_TRUE(device.isPeriodicActive());
@@ -4985,6 +5031,42 @@ void test_external_i2c_error_with_matching_text_caches_generic_reason() {
   }
 }
 
+void test_measurement_preflight_rejections_cache_stable_messages() {
+  for (Err error : {Err::INVALID_PARAM, Err::INVALID_CONFIG}) {
+    PreciseTimingTransport ctx;
+    SHT3xDevice device;
+    TEST_ASSERT_TRUE(device.bind(makePreciseTimingConfig(ctx)).ok());
+    TEST_ASSERT_TRUE(device.requestMeasurement().inProgress());
+    PollJobResult result;
+    char message[] = "adapter preflight";
+    const Status rejected = Status::Error(error, message, -17);
+    if (error == Err::INVALID_PARAM) {
+      ctx.writeStatus = rejected;
+    } else {
+      TEST_ASSERT_TRUE(device.pollJob(ctx.nowMs, 1, result).inProgress());
+      advancePreciseTimeMs(ctx, device.estimateMeasurementTimeMs());
+      ctx.readStatus = rejected;
+    }
+
+    const TargetHealth health = targetHealth(device);
+    const uint32_t successes = device.transportSuccess();
+    const Status st = device.pollJob(ctx.nowMs, 1, result);
+    TEST_ASSERT_TRUE(result.terminal);
+    TEST_ASSERT_EQUAL(error, st.code);
+    TEST_ASSERT_EQUAL_INT32(-17, st.detail);
+    TEST_ASSERT_EQUAL_STRING(message, st.msg);
+    message[0] = 'X';
+    const Status cached = device.lastMeasurementStatus();
+    TEST_ASSERT_EQUAL(error, cached.code);
+    TEST_ASSERT_EQUAL_INT32(-17, cached.detail);
+    TEST_ASSERT_EQUAL_STRING(error == Err::INVALID_PARAM ? "Invalid I2C parameter"
+                                                        : "Invalid I2C configuration", cached.msg);
+    TEST_ASSERT_EQUAL_UINT32(successes, device.transportSuccess());
+    TEST_ASSERT_EQUAL_UINT32(0, device.transportFailures());
+    assertTargetHealth(health, device);
+  }
+}
+
 void test_declared_read_header_nack_keeps_specific_code() {
   PreciseTimingTransport ctx;
   ctx.readStatus = Status::Error(Err::I2C_NACK_READ, "callback NACK", 42);
@@ -5043,6 +5125,7 @@ void test_humidity_crc_failure_does_not_publish_new_frame() {
   st = device.pollJob(ctx.nowMs, 1, result);
   TEST_ASSERT_EQUAL(Err::CRC_MISMATCH, st.code);
   TEST_ASSERT_EQUAL_STRING("CRC mismatch (humidity)", st.msg);
+  TEST_ASSERT_EQUAL_STRING("CRC mismatch (humidity)", device.lastMeasurementStatus().msg);
   TEST_ASSERT_TRUE(result.terminal);
   TEST_ASSERT_FALSE(result.completed);
   TEST_ASSERT_EQUAL_UINT32(82u, result.requestId);
@@ -5416,6 +5499,9 @@ void test_general_call_ack_preserves_absent_target_health() {
       cfg.i2cAddress = address;
       cfg.offlineThreshold = threshold;
       cfg.allowGeneralCallReset = true;
+      // Make tIDLE outlast the reset wait and cross the clock wrap during settling.
+      cfg.commandDelayMs = 5;
+      ctx.nowMs = UINT32_MAX - 6U;
       SHT3xDevice device;
       TEST_ASSERT_TRUE(device.bind(cfg).ok());
       ctx.failCommand = cmd::CMD_READ_STATUS;
@@ -5442,6 +5528,7 @@ void test_general_call_ack_preserves_absent_target_health() {
 
       TEST_ASSERT_EQUAL(Err::DEVICE_NOT_FOUND, device.probe().code);
       assertTransfer(ctx, 1, cfg, address, 2, cmd::CMD_READ_STATUS, 0);
+      TEST_ASSERT_TRUE(ctx.transfers[1].timeMs - ctx.transfers[0].timeMs >= cfg.commandDelayMs);
       assertTargetHealth(health, device);
       TEST_ASSERT_FALSE(device.hardwareStateValid());
       TEST_ASSERT_EQUAL_UINT32(1, device.transportSuccess());
@@ -6409,6 +6496,7 @@ int main(int argc, char** argv) {
   RUN_TEST(test_read_settings_periodic_exposes_status_busy_reason);
   RUN_TEST(test_read_settings_transport_failure_is_preserved);
   RUN_TEST(test_clear_status_command_only_failure_and_busy_modes);
+  RUN_TEST(test_status_restore_skips_break_when_unbound_idle_or_busy);
   RUN_TEST(test_status_restore_offline_latch_never_attempts_break);
   RUN_TEST(test_status_restore_observe_only_can_restart_after_fetch_failure);
   RUN_TEST(test_status_restore_timeout_before_break_preserves_mode);
@@ -6453,6 +6541,7 @@ int main(int argc, char** argv) {
   RUN_TEST(test_last_error_message_is_stable_after_transient_callback_buffer_changes);
   RUN_TEST(test_unsupported_read_header_nack_keeps_reason_in_both_caches);
   RUN_TEST(test_external_i2c_error_with_matching_text_caches_generic_reason);
+  RUN_TEST(test_measurement_preflight_rejections_cache_stable_messages);
   RUN_TEST(test_declared_read_header_nack_keeps_specific_code);
   RUN_TEST(test_humidity_crc_failure_does_not_publish_new_frame);
   RUN_TEST(test_protocol_failures_are_single_logical_failures_and_can_recover);

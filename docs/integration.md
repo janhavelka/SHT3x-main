@@ -72,26 +72,29 @@ conversion, reset settle, command spacing — perform none.
 ## Synchronous Helpers
 
 `recover()`, `resetToDefaults()`, `resetAndRestore()` and `begin()` are
-synchronous. They are bounded, but the bound is a callback count, and the wall
-clock you must budget for is:
+synchronous. Budget for command spacing before writes and reads as well as
+the Break and reset waits.
 
 ```text
-worst case = (I2C callbacks x i2cTimeoutMs)
-           + the listed settle waits
-           + your own busReset/hardReset callback time
+time budget = (I2C callbacks x i2cTimeoutMs) + command spacing + settle waits
+            + your own busReset/hardReset callback time
 ```
 
-With the default `i2cTimeoutMs = 50` and every recovery rung enabled, that is
-roughly 0.66 s for `recover()` and 1.45 s for `resetAndRestore()`, plus your
-reset callbacks, which the driver does not bound at all. An I2C task with a
-short tick or a task watchdog must either budget for that or stay on
-`requestEnsureIdle()`, which spreads the same reconciliation across polls.
+The full recovery ladder uses up to 13 I2C callbacks and one call each to
+`busReset` and `hardReset`. Restoring cached settings adds up to 16 I2C
+callbacks. At the default 50 ms timeout, the I2C portion alone can take
+650 ms for `recover()` or 1450 ms for `resetAndRestore()`. Bound your own
+reset callbacks. For an owner with a short tick or watchdog, use
+`requestEnsureIdle()` to spread reconciliation across polls.
 
-For a disruptive `readStatusWithModeRestore()`, inspect `stopStatus`,
+`readStatusWithModeRestore()` uses at most four I2C callbacks for Break,
+the status command and read, then restart. Inspect `stopStatus`,
 `statusReadStatus` and `restoreStatus` to locate a failure. `BUSY` alone
-cannot identify the step. `modeInterrupted` records a Break transfer attempt
-even when the physical effect is uncertain. If admission or preflight
-prevents the write, `restored` stays true because no restart was needed.
+cannot identify the step. If admission or preflight prevents Break,
+`modeInterrupted` stays false and `restored` stays true. An attempted
+Break sets `modeInterrupted` even when its physical effect is uncertain.
+If the stop fails, restart is skipped and `restoreStatus` stays OK.
+Check `restored` to determine whether acquisition resumed after Break.
 
 If your scheduler keeps 64-bit deadlines, pass the low 32 bits into
 `JobRequest::deadlineMs`. The driver's comparisons are wrap-safe as long as the
@@ -146,6 +149,7 @@ Rules that matter in practice:
   write after command spacing and observes a bounded 3 ms reset wait.
   OK means the broadcast succeeded and settled. There is no target read.
   An ACK counts only as transport success and preserves any offline latch.
+  A failed transfer increments both transport and logical failures once.
   Even a failed write may have reset devices. After a transfer attempt,
   including a failed settle wait, treat acquisition state as unverified.
 
