@@ -56,7 +56,7 @@ constexpr bool isExpectedNotReady(Err error) {
   return error == Err::MEASUREMENT_NOT_READY;
 }
 
-/// True only for a presence probe that proved an address was absent.
+/// True for a presence check that reported an unacknowledged address.
 /// @param error Error code to classify.
 /// @return true only for the device-not-found code.
 constexpr bool isAbsent(Err error) {

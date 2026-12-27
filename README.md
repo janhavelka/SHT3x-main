@@ -7,7 +7,7 @@ Deterministic, framework-neutral C++17 I2C driver for SHT3x
 
 - **Injected I2C transport** - no Wire dependency in library code
 - **Framework-neutral core** - Arduino and ESP-IDF integration live behind callbacks/adapters
-- **CRC validation** - all 16-bit data words CRC-checked
+- **CRC validation** - typed reads check each word, raw reads leave CRC to the caller
 - **Alert mode support** - read/write limits, encode/decode helpers
 - **Periodic + ART modes** - 0.5/1/2/4/10 mps and ART
 - **Owner-safe jobs** - passive binding, one-transfer polling, deadlines, identity, and zero-I2C cancellation
@@ -30,7 +30,7 @@ Two ways to use it:
   [docs/integration.md](docs/integration.md).
 
 CI builds the Arduino ESP32-S3/S2 and native ESP-IDF S2/S3 examples and runs the
-native test suite, package inspection, strict Doxygen, and the repository
+native test suite, package build, strict Doxygen, and the repository
 contract gates. Hardware coverage is narrower than software coverage and is
 tracked separately in [docs/hardware.md](docs/hardware.md).
 
@@ -46,7 +46,7 @@ must validate its selected toolchain and target.
 Add to `platformio.ini`:
 
 ```ini
-lib_deps = 
+lib_deps =
   https://github.com/janhavelka/SHT3x-main.git
 ```
 
@@ -83,133 +83,81 @@ bring-up and protocol diagnostics, not a production task architecture.
 
 ## Quick Start
 
+For a complete diagnostic CLI, build [the Arduino example](examples/01_basic_bringup_cli/main.cpp).
+For a smaller Arduino-ESP32 sketch, copy [I2cTransport.h](examples/common/I2cTransport.h)
+and [TransferStats.h](examples/common/TransferStats.h) next to your `main.cpp`.
+These example headers supply the Wire callbacks. Adjust SDA, SCL and the
+sensor address for your board.
+
 ```cpp
-#include <Wire.h>
+#include <Arduino.h>
 #include "SHT3x/SHT3x.h"
-
-// Transport callbacks
-static SHT3x::Status mapWireError(uint8_t result, const char* msg) {
-  // Arduino Wire error codes are core-dependent. The mapping below matches ESP32 Arduino core.
-  // If your core does not distinguish bus/timeout reliably, map unknown codes to I2C_ERROR
-  // and carry the raw code in Status::detail.
-  switch (result) {
-    case 0: return SHT3x::Status::Ok();
-    case 1: return SHT3x::Status::Error(SHT3x::Err::I2C_ERROR, "Write too long", result);
-    case 2: return SHT3x::Status::Error(SHT3x::Err::I2C_NACK_ADDR, msg, result);
-    case 3: return SHT3x::Status::Error(SHT3x::Err::I2C_NACK_DATA, msg, result);
-    case 4: return SHT3x::Status::Error(SHT3x::Err::I2C_BUS, msg, result);
-    case 5: return SHT3x::Status::Error(SHT3x::Err::I2C_TIMEOUT, msg, result);
-    default: return SHT3x::Status::Error(SHT3x::Err::I2C_ERROR, msg, result);
-  }
-}
-
-SHT3x::Status i2cWrite(uint8_t addr, const uint8_t* data, size_t len,
-                       uint32_t timeoutMs, void* user) {
-  TwoWire* wire = static_cast<TwoWire*>(user);
-  if (wire == nullptr) {
-    return SHT3x::Status::Error(SHT3x::Err::INVALID_CONFIG, "Wire instance is null");
-  }
-  // ESP32 Wire has a shared, owner-configured timeout. Never start a transfer
-  // whose effective bound is longer than the callback budget.
-  if (timeoutMs == 0 || wire->getTimeOut() > timeoutMs) {
-    return SHT3x::Status::Error(SHT3x::Err::INVALID_CONFIG,
-                                "Wire timeout exceeds callback budget");
-  }
-  wire->beginTransmission(addr);
-  size_t written = wire->write(data, len);
-  uint8_t result = wire->endTransmission(true);
-  if (written != len) {
-    return SHT3x::Status::Error(SHT3x::Err::I2C_ERROR, "Write incomplete",
-                                static_cast<int32_t>(written));
-  }
-  return mapWireError(result, "Write failed");
-}
-
-SHT3x::Status i2cWriteRead(uint8_t addr, const uint8_t* tx, size_t txLen,
-                           uint8_t* rx, size_t rxLen, uint32_t timeoutMs, void* user) {
-  if (txLen > 0) {
-    return SHT3x::Status::Error(SHT3x::Err::INVALID_PARAM,
-                                "Combined write+read not supported");
-  }
-  if (rxLen == 0) {
-    return SHT3x::Status::Ok();
-  }
-  TwoWire* wire = static_cast<TwoWire*>(user);
-  if (wire == nullptr) {
-    return SHT3x::Status::Error(SHT3x::Err::INVALID_CONFIG, "Wire instance is null");
-  }
-  if (timeoutMs == 0 || wire->getTimeOut() > timeoutMs) {
-    return SHT3x::Status::Error(SHT3x::Err::INVALID_CONFIG,
-                                "Wire timeout exceeds callback budget");
-  }
-  size_t received = wire->requestFrom(addr, rxLen);
-  if (received != rxLen) {
-    if (received == 0) {
-      return SHT3x::Status::Error(SHT3x::Err::I2C_ERROR, "Read returned 0 bytes",
-                                  static_cast<int32_t>(received));
-    }
-    for (size_t i = 0; i < received; i++) {
-      (void)wire->read();
-    }
-    return SHT3x::Status::Error(SHT3x::Err::I2C_ERROR, "Read failed");
-  }
-  for (size_t i = 0; i < rxLen; i++) {
-    rx[i] = wire->read();
-  }
-  return SHT3x::Status::Ok();
-}
+#include "I2cTransport.h"
 
 SHT3x::SHT3x device;
 
-uint32_t appNowMs(void*) { return millis(); }
-uint32_t appNowUs(void*) { return micros(); }
-void appYield(void*) { yield(); }
-
 void setup() {
   Serial.begin(115200);
-  Wire.begin(8, 9);  // SDA, SCL
-  Wire.setClock(400000);
-  Wire.setTimeOut(50);
-
   SHT3x::Config cfg;
-  cfg.i2cWrite = i2cWrite;
-  cfg.i2cWriteRead = i2cWriteRead;
-  cfg.i2cUser = &Wire;
-  cfg.nowMs = appNowMs;
-  cfg.nowUs = appNowUs;
-  cfg.cooperativeYield = appYield;
   cfg.i2cAddress = 0x44;
-  cfg.transportCapabilities = SHT3x::TransportCapability::NONE;
-
-  auto status = device.begin(cfg);
-  if (!status.ok()) {
-    Serial.printf("Init failed: %s\n", status.msg);
+  cfg.i2cTimeoutMs = 50;
+  if (!transport::initWire(8, 9, 400000, cfg.i2cTimeoutMs)) {
+    Serial.println("Wire setup failed");
     return;
   }
+  cfg.i2cWrite = transport::wireWrite;
+  cfg.i2cWriteRead = transport::wireWriteRead;
+  cfg.i2cUser = &Wire;
+  cfg.transportCapabilities = SHT3x::TransportCapability::NONE;
+  cfg.nowMs = [](void*) -> uint32_t { return millis(); };
+  cfg.nowUs = [](void*) -> uint32_t { return micros(); };
+  cfg.cooperativeYield = [](void*) { yield(); };
 
-  Serial.println("Device initialized!");
+  const auto status = device.begin(cfg);
+  if (!status.ok()) {
+    Serial.printf("Init failed: %s\n", status.msg);
+  }
 }
 
 void loop() {
-  device.tick(millis());
-
-  // Example: request a single-shot measurement
-  static bool pending = false;
-  if (!pending) {
-    if (device.requestMeasurement().code == SHT3x::Err::IN_PROGRESS) {
-      pending = true;
-    }
+  if (!device.isInitialized()) {
+    return;
   }
 
-  if (pending && device.measurementReady()) {
-    SHT3x::Measurement m;
-    if (device.getMeasurement(m).ok()) {
-      Serial.printf("T=%.2f C, RH=%.2f %%\n", m.temperatureC, m.humidityPct);
+  const uint32_t now = millis();
+  if (!device.measurementPending()) {
+    static uint32_t lastRequest = 0;
+    if (now - lastRequest < 1000U) {
+      return;
     }
-    pending = false;
+    lastRequest = now;
+    const auto status = device.requestMeasurement();
+    if (!status.inProgress()) {
+      Serial.printf("Request failed: %s\n", status.msg);
+    }
+    return;
+  }
+
+  SHT3x::PollJobResult step;
+  auto status = device.pollJob(now, 1, step);
+  if (!step.terminal) {
+    return;
+  }
+  SHT3x::Measurement sample;
+  if (status.ok()) {
+    status = device.getMeasurement(sample);
+  }
+  if (status.ok()) {
+    Serial.printf("T=%.2f C, RH=%.2f %%\n", sample.temperatureC, sample.humidityPct);
+  } else {
+    Serial.printf("Measurement failed: %s\n", status.msg);
   }
 }
 ```
+
+This sketch uses synchronous startup and schedules at most one sample per
+second. It reports failed requests and reads. If the driver latches offline,
+check the bus and follow the Recovery Ladder section below.
 
 ## Owner-safe production operation model
 
@@ -227,13 +175,20 @@ SHT3x::Config cfg = makeApplicationOwnedConfig();
 cfg.healthPolicy = SHT3x::HealthPolicy::OBSERVE_ONLY;
 cfg.i2cTimeoutMs = 20;  // The owner/adapter must enforce this callback bound.
 
-SHT3x::Status st = device.bind(cfg);  // zero I2C
+// Once at startup, in a function returning SHT3x::Status.
+auto st = device.bind(cfg);
+if (!st.ok()) {
+  return st;
+}
+return device.requestEnsureIdle({requestId, nowMs + 1000U, true});
+```
 
-SHT3x::JobRequest startup{requestId, nowMs + 1000U, true};
-st = device.requestEnsureIdle(startup);  // zero I2C
+On `IN_PROGRESS`, poll from the owning task on subsequent scheduler ticks.
+Handle any other request result immediately.
 
+```cpp
 SHT3x::PollJobResult step;
-st = device.pollJob(nowMs, 1, step);     // zero or one transport callback
+const auto st = device.pollJob(nowMs, 1, step);
 if (step.terminal) {
   publishOnce(step.requestId, step.outcome, step.phase, step.effect, st);
 }
@@ -245,8 +200,9 @@ CRC-checked status read. It uses at most four transport callbacks across polls
 and leaves the sensor in verified single-shot idle state on success.
 
 `requestMeasurement(JobRequest)` also performs zero I2C. Each `pollJob()` call
-uses at most one callback even if a larger budget is supplied. `maxInstructions
-== 0` and all conversion/settle/command-spacing wait phases are bus-silent.
+uses at most one callback even if a larger budget is supplied. A zero budget or an unexpired
+wait keeps the bus idle. Once conversion and command spacing allow a read,
+the same poll can fetch the sample.
 The caller-provided `nowMs` and `Config::nowMs` must be the same wrapping timebase;
 absolute deadlines must be within `INT32_MAX` milliseconds of the request.
 Both injected clocks are monotonic unsigned scheduler clocks that may wrap modulo
@@ -273,8 +229,9 @@ Cancelling a measurement with `RESULT_MAY_BE_PENDING` preserves an already
 verified acquisition baseline: it means unread result data may exist, not that
 the sensor's acquisition mode became unknown.
 
-While any cooperative job is active, synchronous/advanced I/O and configuration
-mutation APIs return `BUSY`; finish or cancel the job before calling them.
+Finish or cancel an active job before synchronous I/O or configuration changes.
+Conflicting calls return `BUSY`. `readSettings()` can still return a cached
+snapshot with `statusReadStatus=BUSY` unless the offline latch blocks it.
 
 The operation classes are intentionally small:
 
@@ -304,7 +261,7 @@ write procedure, so there is no rare NVM operation class in this library.
 | `getConfig()` | Return the cached configuration currently held by the driver. |
 | `probe()` | Raw presence check with no health tracking. |
 | `recover()` | Manual recovery ladder that restores communications but leaves the driver in idle single-shot mode. |
-| `resetToDefaults()` / `resetAndRestore()` | Reset-only or reset-plus-RAM-restore maintenance helpers. |
+| `resetToDefaults()` / `resetAndRestore()` | Recover, then issue a soft reset for defaults or reapply the RAM restore plan. |
 
 ### Measurement and Scheduling
 
@@ -473,14 +430,11 @@ Fetch Data read, the driver may treat that generic error as inferred no-data
 only inside its bounded readiness window; outside that window, and for every
 other read, it remains a terminal error. Wire therefore never contributes to
 the proven-NACK counter.
-`timeoutMs` passed to callbacks is a requested bound. On a shared bus the bus
-owner owns the actual Wire clock and timeout and may ignore per-call changes;
-library code never mutates global Wire settings.
-
-The shipped Arduino diagnostic adapter enforces that callback bound strictly:
-an operation returning after `timeoutMs` is reported as `I2C_TIMEOUT` even if
-Wire also reports a complete transfer, and late read bytes are drained. A late
-completion is not accepted as an on-time owner callback.
+The bus owner configures Wire's clock and timeout. The example adapter
+rejects a callback budget shorter than the configured Wire timeout before
+bus access. Its elapsed-time check detects overruns after the transfer and
+returns `I2C_TIMEOUT` even for a complete transfer. It drains late read bytes.
+The adapter cannot interrupt a blocking Wire call.
 
 ## Periodic No-Data Semantics
 
@@ -543,15 +497,15 @@ because the vendor requirement is command-to-next-command spacing.
 |-----|---------------------|-----------------------|-------|
 | `bind()` | 0 | None | Passive local binding; `hardwareStateValid()==false`. |
 | `requestMeasurement()` / `requestEnsureIdle()` | 0 | None | Only schedules state with nonzero identity for `JobRequest`. |
-| `pollJob(..., 0, ...)` or a wait phase | 0 | None | Returns active progress without bus access. |
+| `pollJob(..., 0, ...)` or an unexpired wait | 0 | None | A deadline or periodic no-data timeout can still terminate the job. |
 | `pollJob(..., >=1, ...)` | 0 or 1 | One callback timeout maximum | Never consumes more than one instruction per call; terminal identity is returned once. |
-| `cancelJob()` / `cancelMeasurement()` | 0 | None | Local cancellation; effect reports pending/changed/indeterminate hardware state. `RESULT_MAY_BE_PENDING` preserves verified acquisition state. |
+| `cancelJob()` / `cancelMeasurement()` | 0 | None | Only `cancelJob()` returns identity and effect. `cancelMeasurement()` returns the status alone. |
 | `requestEnsureIdle()` complete job | 4 maximum across polls | Two bus-silent settle phases | Break, reset, status command, status read; caller deadline/cancel applies. |
 | `begin()` | 4, or 5 with periodic/ART start | Break 2 ms + reset 3 ms + command-spacing guards | Break and soft reset are attempted independently; success requires either accepted-and-settled command plus a clean CRC-valid status read, then the optional start. |
 | `getMeasurement()` / cached sample getters | 0 transactions | none | Reads cached data only. |
 | `setMode(SINGLE_SHOT)` / `stopPeriodic()` | Break command if periodic/ART active | command spacing + write timeout + 2 ms break wait | No sensor command when already idle. |
 | `startPeriodic()` / `startArt()` | Optional Break, then start command | command spacing + write timeout, plus break wait if needed | Updates cached desired settings only after success. |
-| `setRepeatability()` / `setPeriodicRate()` | 0 when idle or in ART; restart sequence only in periodic mode | Bounded by `startPeriodic()` for an active periodic restart | ART changes only the desired restore cache because its fixed command encodes neither setting. Periodic restart failures leave the last fully applied cache intact. |
+| `setRepeatability()` / `setPeriodicRate()` | 0 when idle or in ART; restart sequence only in periodic mode | Bounded by `startPeriodic()` for an active periodic restart | ART updates local configuration and the restore plan without changing acquisition. Periodic restart failures leave the last fully applied cache intact. |
 | `setClockStretching()` | 0 transactions | none | Selects the single-shot command family only. `readSerialNumber()` takes its own explicit `stretch` argument and ignores this setting. |
 | `readStatus()` / `readHeaterStatus()` | Status command + receive-only read | command spacing + write/read timeout | Returns `BUSY` during any cooperative job or active periodic/ART. |
 | `readStatusWithModeRestore()` | Up to 4 callbacks for Break, status command and read, then restart | Command spacing, callback timeouts and 2 ms Break wait | An accepted Break interrupts cadence. Inspect step statuses on failure. |
@@ -560,7 +514,7 @@ because the vendor requirement is command-to-next-command spacing.
 | `readSerialNumber()` | Serial command + receive-only 6-byte read | command spacing + write/read timeout | CRC-checks both serial words. |
 | `readAlertLimit*()` | Alert-limit read command + receive-only 3-byte read | command spacing + write/read timeout | Blocked while periodic/ART is active. |
 | `writeAlertLimit*()` | 3: alert write + status command/read | command spacing + three callback bounds | Writes append CRC and then check command/checksum status bits. Cache changes only after verification. |
-| `disableAlerts()` | 6 maximum | bounded by two `writeAlertLimitRaw()` calls | Partial success is possible; returned status identifies the failing call and the per-limit cache exposes confirmed writes. |
+| `disableAlerts()` | 6 maximum | bounded by two `writeAlertLimitRaw()` calls | Writes `HIGH_SET` then `LOW_SET` and returns the first error without a step index. Read both limits back after a partial failure. |
 | `writeCommand()` / `writeCommandWithData()` | 1 command write | command spacing + write timeout | Advanced direct access; normal helpers are preferred. |
 | `readCommand()` | Command write + receive-only read | command spacing + write/read timeout | Read length is capped to documented SHT3x frame sizes. |
 | `probe()` | Status command + read via raw transport | command spacing + write/read timeout | Returns `BUSY` during periodic/ART. Otherwise diagnostic only; does not update logical, transport, protocol, or state health. |
@@ -576,8 +530,8 @@ effect at the call site. CRC failure completes the operation exactly once as a
 logical/protocol failure, does not increment transport failures, and never
 publishes the previous sample as a newly completed frame.
 
-`end()` is local-only. It clears runtime/session state, but does not clear the
-cached configuration, cached restore plan, health counters, or last error. It
+`end()` clears jobs and samples and sets the local mode to `SINGLE_SHOT`.
+It retains the other configuration fields, restore plan, counters and last error. It
 does not send Break or reset and does not guarantee that the physical sensor has
 stopped periodic/ART acquisition. Call `stopPeriodic()` before `end()` when
 hardware acquisition state matters, and cancel an active job first when its
@@ -635,19 +589,10 @@ Cached settings (RAM only):
 - heaterEnabled
 - alert limits (raw, per register)
 
-Example usage:
-```cpp
-sensor.setRepeatability(SHT3x::Repeatability::MEDIUM_REPEATABILITY);
-sensor.setHeater(true);
-sensor.writeAlertLimitRaw(SHT3x::AlertLimitKind::HIGH_SET, 0x2222);
-sensor.startPeriodic(SHT3x::PeriodicRate::MPS_2,
-                     SHT3x::Repeatability::MEDIUM_REPEATABILITY);
-
-// On fault:
-sensor.resetToDefaults();   // app must reconfigure
-// or
-sensor.resetAndRestore();   // restores cached settings
-```
+Check the status of each configuration change before starting acquisition.
+After a fault, choose one recovery policy. Use `resetToDefaults()` when
+the application will reconfigure the device, or `resetAndRestore()` to
+apply the cached plan. Check the returned status before resuming sampling.
 
 ## Thread-Safety / ISR-Safety
 
@@ -657,8 +602,8 @@ The driver is **not** thread-safe and must be externally serialized. Do not call
 
 - Default is **no clock stretching**, and the driver never depends on stretching:
   the cooperative single-shot path always waits the estimated conversion time in
-  a bus-silent phase and only then issues the read, so the sensor already has
-  data latched and never holds SCL. `ClockStretching::STRETCH_ENABLED` therefore
+  a bus-silent phase and only then issues the read, so a normally operating sensor should
+  already have data available. `ClockStretching::STRETCH_ENABLED` therefore
   changes only which single-shot command word is sent; it does not change the
   driver's timing, and it does not require a larger `i2cTimeoutMs`.
 - `Config::clockStretching` applies to single-shot commands only. Periodic/ART
@@ -727,13 +672,17 @@ The driver tracks I2C communication health:
 ```cpp
 // Check state
 if (device.state() == SHT3x::DriverState::OFFLINE) {
-  Serial.println("Device offline!");
-  device.recover();  // Try to reconnect
+  // Only from a context that can accept synchronous recovery latency.
+  const auto status = device.recover();
+  if (!status.ok()) {
+    Serial.printf("Recovery failed: %s\n", status.msg);
+  }
 }
 
 // Get statistics
 Serial.printf("Failures: %u consecutive, %lu total\n",
-              device.consecutiveFailures(), device.totalFailures());
+              static_cast<unsigned>(device.consecutiveFailures()),
+              static_cast<unsigned long>(device.totalFailures()));
 Serial.printf("Last bus activity: %lu ms\n",
               static_cast<unsigned long>(device.lastBusActivityMs()));
 ```
@@ -802,8 +751,8 @@ ensure-idle jobs. `request` performs no I2C; `job current` is a zero-budget
 inspection; `job cancel` is local and zero-I2C; terminal results are retained
 only after request/type/status/outcome/effect validation. Transfer counters
 cover callbacks through the injected driver adapter, not direct application
-bus operations such as `scan`. Other commands reject an active owner job rather
-than cancelling it implicitly.
+bus operations such as `scan`. Conflicting driver operations reject an active job.
+Commands such as `help`, `version` and the application-owned `scan` remain available.
 
 The Arduino example leaves Wire timing under the application's ownership.
 Configure its Wire timeout no larger than `Config::i2cTimeoutMs`; a shorter
@@ -811,7 +760,9 @@ callback budget is rejected with `INVALID_CONFIG` before bus access. The
 adapter never changes that owner setting, and its elapsed-time check detects
 an overrun after a transfer rather than imposing a separate blocking deadline.
 
-Hardware mutations require a literal final `confirm`. General-call reset is
+Use a literal final `confirm` where `help` shows it, for example `heater on confirm`.
+Commands such as `heater off` and `periodic stop` take no confirmation.
+General-call reset is
 disabled by the example transports/configuration by default and additionally
 requires `greset arm` immediately followed by `greset confirm`; an intervening
 command disarms it locally without I2C.
@@ -827,11 +778,13 @@ Software tests and CI do not prove electrical behavior, board layout, fixture
 quality, or sensor accuracy. `docs/hardware.md` is the maintained evidence
 status and HIL procedure.
 
-The automatic serial runner is:
+See [the HIL runbook](docs/hardware.md#serial-runner) for firmware identity
+requirements, including extra build metadata for ESP-IDF. Replace the sample
+operator and port before a live run. A dry run always reports `INCOMPLETE`.
 
 ```bash
-python tools/run_sht3x_hil.py --dry-run --expect-address 0x44 --board esp32s3 --target-name desk --operator <name>
-python tools/run_sht3x_hil.py --port COMx --baud 115200 --expect-address 0x44 --board esp32s3 --target-name desk --operator <name>
+python tools/run_sht3x_hil.py --dry-run --allow-incomplete --expect-address 0x44 --board esp32s3 --target-name desk --operator Alex
+python tools/run_sht3x_hil.py --port COMx --baud 115200 --expect-address 0x44 --board esp32s3 --target-name desk --operator Alex
 ```
 
 Default runner groups cover safe smoke, single-shot low/medium/high,
@@ -854,8 +807,8 @@ Live runs also require the checkout's tracked files to be clean. Use
 development evidence from a dirty checkout or image. Duration-soak acceptance
 checks the requested elapsed time, plausible extrema,
 logical/transport/protocol counters, and the request-ID/`pollJob()`/milli-unit
-path. Built-in runs finish with deterministic
-single-shot/no-stretch/high-repeatability cleanup and verification. `FAIL`,
+path. After identity verification, built-in runs attempt
+single-shot/no-stretch/high-repeatability cleanup while serial framing is intact. `FAIL`,
 `INCOMPLETE`, and `OPERATOR_REVIEW_REQUIRED` are nonzero process outcomes;
 `--allow-incomplete` is available for planning workflows that intentionally
 leave fixture/operator rows open.

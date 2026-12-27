@@ -14,8 +14,8 @@ of those prove humidity accuracy or ALERT pin behavior.
 
 ## Coverage Status
 
-What the serial CLI surface has and has not been exercised on real hardware.
-Update a row only when a transcript backs it.
+These rows summarize past bench runs, primarily on ESP32-S3 with Arduino.
+They do not certify the current commit. Update a row only when a transcript backs it.
 
 | Area | Status | What stronger evidence needs |
 | --- | --- | --- |
@@ -51,28 +51,38 @@ The host runner is [`tools/run_sht3x_hil.py`](../tools/run_sht3x_hil.py). It
 drives the Arduino or ESP-IDF diagnostic CLI over a serial port. It does not
 talk to I2C directly and does not flash firmware.
 
-Dry run (parser and plan check only, no hardware):
+Preview the command plan without hardware. The verdict is `INCOMPLETE`
+(exit 2 by default). `--allow-incomplete` lets this preview exit successfully.
 
 ```bash
-python tools/run_sht3x_hil.py --dry-run --expect-address 0x44 --board esp32s3 --target-name desk --operator <name>
+python tools/run_sht3x_hil.py --dry-run --allow-incomplete --expect-address 0x44 --board esp32s3 --target-name desk --operator Alex
 ```
 
-Hardware run:
+For a live run, install `pyserial`, close any serial monitor and substitute
+your port, board, target name and operator.
 
 ```bash
-python tools/run_sht3x_hil.py --port COMx --baud 115200 --expect-address 0x44 --board esp32s3 --target-name desk --operator <name>
+python tools/run_sht3x_hil.py --port COMx --baud 115200 --expect-address 0x44 --board esp32s3 --target-name desk --operator Alex
 ```
 
 By default the runner derives the expected library version from `library.json`,
-expects the current checkout commit, and refuses a live run from a dirty
-worktree. Override identity deliberately with `--expect-library-version`,
+expects the current checkout commit, and rejects tracked changes in a live run.
+Override identity deliberately with `--expect-library-version`,
 `--expect-library-commit`, or `--allow-dirty-firmware`; the selected and observed
 values are retained in the run artifacts. A failed identity preflight stops the
 run before any optional destructive command.
 
-The `version` response also records the runtime framework, build target, and
-Arduino-core/ESP-IDF version. This prevents a command-compatible but
-wrong-framework image from being accepted as the intended target.
+The runner accepts both `arduino` and `native-esp-idf`. It checks that the
+normalized target contains the requested board name and that the relevant
+framework versions are present. Compare the reported framework and versions
+with your intended build before accepting evidence.
+
+The PlatformIO build embeds the Git revision and tracked worktree status.
+The stock native ESP-IDF example reports `unknown` for both. It supports
+interactive diagnostics, but live HIL requires the build to define
+`SHT3X_GIT_COMMIT` and `SHT3X_GIT_STATUS` as string literals when compiling
+the CLI. Use the actual 12-hex-digit revision and `clean` or `dirty` status.
+`--allow-dirty-firmware` still requires a matching revision and library version.
 
 Each run creates `hil_logs/sht3x_<UTC_TIMESTAMP>/` containing
 `serial_transcript.txt`, `summary.md`, `summary.json`, `progress.jsonl`,
@@ -90,8 +100,9 @@ or re-establish the serial session and perform the restore procedure manually.
 
 ## Default Command Sequence
 
-The default sequence is safe by design: no status clearing, heater enable, alert
-writes, resets, raw command writes, fault injection, or soak. It confirms the
+Both examples issue Break and soft reset during startup. The default serial
+plan changes acquisition modes but sends no reset, clear-status, heater-enable,
+alert-write, raw-write, fault-injection or soak commands. It checks the
 bounded `status_restore` interruption and proves that request inspection and
 cancellation perform zero I2C callbacks. This block is checked against
 `tools/run_sht3x_hil.py` by `tools/check_hil_contract.py`.
@@ -176,21 +187,23 @@ start/fetch/stop paths, zero-transfer request/cancel/result evidence, and final
 | `--include-output-tests` | ALERT output operator/GPIO procedure | Needs GPIO or logic-analyzer evidence. |
 | `--include-fault-tests` | fault/unplug/CRC-injection procedure | Needs a safe jig, interposer, or emulator. |
 
-`--include-output-tests` can produce `OPERATOR_REVIEW_REQUIRED` when operator or
-GPIO evidence is missing. `--include-fault-tests` records
-`SKIP_REQUIRES_FIXTURE` without a suitable fixture. Behavior the firmware does
-not implement is recorded as `SKIP_UNSUPPORTED`, never hidden as a pass.
+The output group adds an `OPERATOR_REVIEW_REQUIRED` row and the fault group
+adds a `SKIP_REQUIRES_FIXTURE` row. Review captures and fixture results
+separately. The runner does not evaluate them. Unsupported firmware operations
+are recorded as `SKIP_UNSUPPORTED`.
 
 Runner verdicts are `PASS`, `FAIL`, `OPERATOR_REVIEW_REQUIRED`, and
 `INCOMPLETE`. A `PASS` covers only the selected automated groups and the
 attached artifacts. Everything except `PASS` exits nonzero;
 `--allow-incomplete` is a planning-only override.
 
-Every firmware mutation in an automated plan uses the literal `confirm` suffix
-shown by both CLIs. General-call reset additionally uses a one-shot `greset
-arm`/`greset confirm` pair, and the runner disarms during cleanup if an armed
-step fails. A `--commands <file>` plan is classified before any serial output is
-produced: unknown and mutation-like commands are rejected, known mutations keep
+Use the literal `confirm` suffix only where CLI help shows it. For example,
+`heater on confirm` requires confirmation and `heater off` does not. General-call
+reset uses a one-shot `greset arm`/`greset confirm` pair. If an armed step fails,
+the runner can disarm only while serial framing is intact.
+
+The runner classifies a `--commands <file>` plan before sending anything.
+It rejects unknown or unconfirmed commands. Known mutations keep
 their opt-in and cleanup policy, and raw command words cannot bypass the heater,
 alert-write, or 4/10 mps opt-ins. The first executable line of a custom plan
 must be exactly `version`, so no read or mutation runs before identity is
@@ -293,6 +306,10 @@ rows as not run. Do not infer them from PlatformIO builds.
 
 ## Restore After A Disruptive Run
 
+The full manual sequence below overwrites alert set points and clears status
+flags. Record diagnostics first and omit those commands if the run did not
+require them. Disabling alerts does not restore previous thresholds.
+
 ```text
 periodic stop
 heater off
@@ -305,12 +322,12 @@ drv
 settings
 ```
 
-The runner performs the applicable cleanup automatically after every built-in
-run, including failure paths, as long as serial communication still works. The
-restore passes only if the final state is `READY`, `online` is true, settings
-show single-shot / high repeatability / no stretch, and no new unexplained
-failures appeared. If a fault test left the sensor disconnected, reconnect
-first, run `recover confirm`, then run the restore block.
+After a successful `version` check the runner attempts applicable cleanup even
+if another command fails, provided serial framing stays intact. The final
+checks require `READY`, online, single-shot, high repeatability, no stretch,
+and zero consecutive and total session failures. If a fault test left the
+sensor disconnected, reconnect first, run `recover confirm`, then run the
+restore block.
 
 ## Ambient Humidity Fixtures
 

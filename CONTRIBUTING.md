@@ -55,8 +55,8 @@ python scripts/generate_version.py check
 Move the accumulated changelog entries from `[Unreleased]` to a dated
 `[X.Y.Z]` section, update supported-version and current-version documentation,
 then run the complete README **Running Tests** matrix. Commit and push the
-release preparation to `main`, and require all GitHub Actions jobs to pass.
-Tag that exact validated `main` commit:
+release preparation to `main`. Check CI for every release-preparation push,
+resolve failures and verify all jobs pass on the exact commit to tag.
 
 ```bash
 git status --short
@@ -65,7 +65,13 @@ git tag -a vX.Y.Z -m "Release vX.Y.Z"
 git push origin vX.Y.Z
 ```
 
-`git status --short` must print nothing. On GitHub, open **Releases**, choose
+`git status --short` must print nothing before tagging. Pushes trigger CI on
+branches only. Run `gh workflow run ci.yml --ref vX.Y.Z` for the tag and verify
+that all jobs pass on the tagged commit before publishing. If a check fails,
+fix the cause on `main`, verify CI, move only the unpublished tag to the fixed
+commit and rerun tag CI. Record each failed run, cause and fixing commit.
+
+On GitHub, open **Releases**, choose
 **Draft a new release**, select the pushed `vX.Y.Z` tag, use `SHT3x vX.Y.Z` as
 the title, paste the matching changelog section, and publish it as the latest
 non-prerelease release.

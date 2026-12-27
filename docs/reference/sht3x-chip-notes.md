@@ -9,7 +9,7 @@ silently resolved. See "Known Vendor Inconsistencies" at the end.
 
 ## Source Inventory
 
-| Source PDF | Role | Version / date | Pages | Notes |
+| Source | Role | Version / date | Pages | Notes |
 | --- | --- | --- | ---: | --- |
 | `vendor/SHT3x_datasheet.pdf` | Primary datasheet | Version 6, February 2019 | 22 | Electrical specs, pinout, I2C protocol, commands, status, CRC, conversions, packaging. |
 | `vendor/SHT3x_HT_AN_AlertMode.pdf` | Alert-mode application note | Version 3.1, November 2023 | 5 | ALERT pin behavior and alert-limit command encodings. |
@@ -17,7 +17,7 @@ silently resolved. See "Known Vendor Inconsistencies" at the end.
 | `vendor/SHT3x_membrane_option_datasheet.pdf` | Variant option datasheet | Version 4.1, March 2025 | 4 | PTFE membrane option, protection, orderable variants. |
 | `vendor/Sensirion_Humidity_Sensors_Testing_at_Ambient_Conditions.pdf` | Test guidance | Version 3, October 2022 | 10 | Ambient-condition fixture guidance for SHT3x verification after assembly; no I2C command additions. |
 | `vendor/Sensirion_AppNotes_Humidity_Sensors_at_a_Glance.pdf` | Supplemental humidity formulas | May 2025 | 3 | Dew point and humidity formulas for application code; no SHT3x command/register additions. |
-| `vendor/HT_AlertMode_BitConversion.xlsx` | Alert-limit conversion workbook | Vendor spreadsheet | - | The only closed-form alert-limit encode/decode arithmetic Sensirion publishes; the application note gives a worked binary procedure instead. |
+| `vendor/HT_AlertMode_BitConversion.xlsx` | Alert-limit conversion workbook | Vendor spreadsheet | - | Provides alert-limit arithmetic alongside the application note's worked binary procedure. |
 
 Inspect the PDFs directly when exact vendor wording, legal notices, figures, or
 mechanical drawings matter.
@@ -31,8 +31,8 @@ I2C, supports two selectable addresses, and is packaged in a 2.5 mm x 2.5 mm x
 
 | Variant | Humidity accuracy anchor | Temperature accuracy anchor | Source |
 | --- | --- | --- | --- |
-| SHT30 | Typ. 2 %RH | Typ. 0.2 degC over 0-65 degC | Datasheet, p. 2 |
-| SHT31 | Typ. 2 %RH | Typ. 0.2 degC over 0-90 degC | Datasheet, p. 2 |
+| SHT30 | Typ. +/-2 %RH | Typ. +/-0.2 degC over 0-65 degC | Datasheet, p. 2 |
+| SHT31 | Typ. +/-2 %RH | Typ. +/-0.2 degC over 0-90 degC | Datasheet, p. 2 |
 | SHT35 | Typ. +/-1.5 %RH | Typ. +/-0.1 degC over 20-60 degC | Datasheet, p. 2 |
 
 | Parameter | Value | Source |
@@ -164,7 +164,7 @@ reproduces the datasheet Fahrenheit formula exactly.
 | Fetch data | `0xE000` | Reads periodic/ART buffered data; NACK if no data is present; buffer clears after fetch. | Datasheet, p. 11 |
 | Break periodic | `0x3093` | Stops periodic acquisition; takes 1 ms. | Datasheet, pp. 11-12 |
 | Soft reset | `0x30A2` | Reinitializes system controller and reloads calibration data. | Datasheet, p. 12 |
-| General-call reset | address `0x00`, byte `0x06` | Resets all devices on bus that support I2C general call; only works while the sensor can still process I2C commands, so it is strictly weaker than `nRESET` / hard reset. | Datasheet, p. 12 |
+| General-call reset | address `0x00`, byte `0x06` | Affects every device supporting this reset. The effect on an SHT3x is equivalent to `nRESET` when it can process the I2C command. An ACK alone cannot identify the responder. | Datasheet, p. 12 |
 | Heater enable / disable | `0x306D` / `0x3066` | Heater is for plausibility checking only; disabled after reset. | Datasheet, pp. 12-13 |
 | Read status / clear status | `0xF32D` / `0x3041` | Clear affects flags 15, 11, 10, and 4. | Datasheet, p. 13 |
 | Get serial number, stretching / no stretching | `0x3780` / `0x3682` | Returns two words plus CRCs; 32-bit serial number. | Serial-number note, p. 1 |
@@ -235,17 +235,16 @@ decode: rawRH = rh7 << 9,  rawT = t9 << 7, then the normal conversion formulas
 ```
 
 Note that the workbook **rounds** to the nearest reduced code. Truncating
-instead biases every threshold low by half a code (about 0.39 %RH / 0.17 degC)
+instead biases thresholds low by about half a code on average (about 0.39 %RH / 0.17 degC)
 and mis-encodes the published `20 %RH / -10 degC` default. Source: alert note,
 pp. 1-3; `HT_AlertMode_BitConversion.xlsx` cells `D8`/`F8`.
 
-Alert limits are volatile and are **not** preserved across a reset. Any reset -
-soft reset, `nRESET`, general call, brown-out or power-up - reloads the four
-initial values in the table above and discards customer-programmed limits, which
-must then be re-written. ALERT is also driven active after every such event,
-which is why status bit 15 has a reset default of `1`. This is the reason the
-driver keeps a RAM restore plan (`CachedSettings::alertRaw`) and re-applies it in
-`resetAndRestore()`. Source: alert note, p. 3, sections 3 and 3.3.
+The alert note (section 2.2, Table 1 and section 3.3) describes loading the
+initial limits at power-up and reset. Treat custom limits as volatile.
+`resetAndRestore()` rewrites only the limits marked valid in the RAM restore
+plan. The note explicitly lists power-up, brown-out, general call and
+`nRESET` as events that can assert ALERT (section 3, Table 5). See the
+status bit 4 discrepancy below before drawing conclusions about soft reset.
 
 Alert mode itself is only active while the sensor runs in periodic (or ART) data
 acquisition mode. Breaking out to single-shot deactivates it. Individual limits
@@ -368,9 +367,9 @@ Recorded so the gaps are deliberate rather than accidental.
 
 - **Cold-boot power-up time `tPU`** (typ 0.5 ms, max 1 ms at 2.4-5.5 V; max
   1.5 ms below 2.4 V, datasheet p. 7). The application owns the delay between VDD
-  reaching `VPOR` and the first `bind()`/`begin()` call. After a reset the driver
-  issues itself - soft reset, general call, or the `Config::hardReset` callback -
-  it waits `RESET_DELAY_MS` (`src/SHT3x.cpp`), which covers both `tPU` and `tSR`.
+  reaching `VPOR` and the first I2C command. Passive `bind()` can run earlier.
+  After a successful soft reset, general call or `Config::hardReset` callback,
+  the driver waits `RESET_DELAY_MS`, which covers both `tPU` and `tSR`.
 - **Fahrenheit conversion** (datasheet p. 14). Celsius only; convert in the
   application.
 - **Dynamic `ADDR` switching** (datasheet p. 8). `Config::i2cAddress` is fixed
@@ -381,5 +380,6 @@ Recorded so the gaps are deliberate rather than accidental.
   `Config::hardReset` callback.
 - **ART conversion time.** The datasheet states the 4 Hz ART output rate but not
   the per-conversion duration, so the driver's first-fetch estimate for ART
-  reuses the single-shot repeatability timing. That is an assumption, not a
-  datasheet fact; an early fetch simply reports not-ready and retries.
+  uses the single-shot timing estimate plus the fetch margin. This is a driver
+  assumption. Eligible no-data responses trigger bounded retries until a
+  sample arrives or the window expires.

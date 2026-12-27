@@ -1,8 +1,8 @@
 # SHT3x ESP-IDF Notes
 
-Scope: framework-neutral core component plus native ESP-IDF diagnostic glue
-around the shared framework-neutral example CLI. Arduino/PlatformIO transport
-and platform setup remain separate and intact.
+The repository provides a framework-neutral driver component and a native
+ESP-IDF diagnostic example. The example shares its command processor with
+Arduino and owns its own I2C and timing adapters.
 
 ## Current State
 
@@ -14,9 +14,9 @@ and platform setup remain separate and intact.
 - `examples/idf/basic` uses the ESP-IDF 5.4+ `driver/i2c_master.h` API.
 - The ESP-IDF example owns the I2C bus/device handles, timing hooks, input task,
   and CLI loop. Neither shipped example supplies `Config::busReset` or
-  `Config::hardReset`, so `iface_reset` returns `UNSUPPORTED` in both. Arduino and ESP-IDF
-  compile the same fixed-buffer `examples/common/Sht3xCli.cpp` command
-  processor behind their own platform hooks.
+  `Config::hardReset`, so `iface_reset confirm` returns `UNSUPPORTED` in both.
+  Both examples compile the fixed-buffer `examples/common/Sht3xCli.cpp`
+  command processor behind their own platform hooks.
 - The ESP-IDF example is a diagnostic bring-up CLI, not a production task model.
 - Its CLI owns every cooperative request with a nonzero identity, validates
   active/terminal result structure and transfer budgets, retains exactly one
@@ -34,15 +34,8 @@ Applications must create and destroy ESP-IDF I2C handles and pass a transport
 context through `Config::i2cUser`. The library does not own pins, pull-ups, bus
 frequency, global handles, locks, OS tasks, reset GPIOs, or ALERT GPIOs.
 
-Required framework-neutral callbacks:
-
-- `i2cWrite`
-- `i2cWriteRead`
-- `nowMs`
-- `nowUs`
-- `cooperativeYield`
-- optional `busReset`
-- optional `hardReset`
+Provide `i2cWrite`, `i2cWriteRead`, `nowMs`, `nowUs` and `cooperativeYield`.
+The reset hooks `busReset` and `hardReset` are optional.
 
 `bind()` and `begin()` reject missing timing/yield hooks as `INVALID_CONFIG`
 before I2C is touched. `bind()` itself performs no I2C or wait. `begin()` is a
@@ -51,36 +44,18 @@ entry point inside an externally scheduled bus-owner task.
 
 ## IDF Transport Adapter
 
-Use ESP-IDF 5.4+:
+The [native adapter](../examples/idf/basic/main/IdfI2cTransport.cpp) uses
+ESP-IDF 5.4 or later and includes the master driver.
 
 ```cpp
 #include <driver/i2c_master.h>
 ```
 
-The adapter should implement the existing callback shape:
+The example uses a single device handle and accepts only its configured
+7-bit address. General-call reset needs a separate bus-wide transport.
 
-```cpp
-Status idfWrite(uint8_t addr,
-                const uint8_t* data,
-                size_t len,
-                uint32_t timeoutMs,
-                void* user);
-
-Status idfWriteRead(uint8_t addr,
-                    const uint8_t* txData,
-                    size_t txLen,
-                    uint8_t* rxData,
-                    size_t rxLen,
-                    uint32_t timeoutMs,
-                    void* user);
-```
-
-Expected behavior:
-
-- Accept the configured 7-bit sensor address and, only if explicitly enabled,
-  general-call `0x00`.
-- `idfWrite()` calls `i2c_master_transmit()`.
-- `idfWriteRead()` calls `i2c_master_receive()` when `txLen == 0`.
+- `idfI2cWrite()` calls `i2c_master_transmit()`.
+- `idfI2cWriteRead()` calls `i2c_master_receive()` for a nonempty read with `txLen == 0`.
 - Reject combined write/read transactions for current SHT3x reads. The driver
   contract separates command write, tIDLE/measurement wait, and receive-only
   read phases.
@@ -150,12 +125,11 @@ single-address device handle is not a bus-wide general-call transport.
 The repository defines pinned ESP-IDF 5.4.2 CI builds for ESP32-S2 and ESP32-S3
 (`.github/workflows/ci.yml`, job `idf-example-build`) and keeps the example/CLI
 contract under repository checks. No local ESP-IDF build result is recorded
-here: confirm the live CI run for the commit you are evaluating. Pure ESP-IDF
-hardware validation remains open.
+here. Confirm the live CI run for the commit you are evaluating. Pure ESP-IDF
+hardware validation remains open. See [serial runner prerequisites](hardware.md#serial-runner)
+for the Git metadata that live HIL requires beyond the stock build.
 
-The following maintenance commands require a full repository checkout:
-
-Run from the repository root:
+Run these maintenance checks from the root of a full checkout.
 
 ```bash
 python tools/check_core_timing_guard.py
@@ -174,8 +148,6 @@ idf.py -C examples/idf/basic build
 idf.py -C examples/idf/basic set-target esp32s2
 idf.py -C examples/idf/basic build
 ```
-
-Confirm live CI logs or local `idf.py` logs before claiming ESP-IDF validation.
 
 ## Remaining Hardware Work
 

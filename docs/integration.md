@@ -66,8 +66,9 @@ ISR-safe; serialize access in the owning task.
    let it reach its terminal result, or cancel it and then schedule
    `requestEnsureIdle()` before assuming the device is idle.
 
-Each `pollJob()` performs at most one transport callback. Wait phases —
-conversion, reset settle, command spacing — perform none.
+Each `pollJob()` performs at most one transport callback. Polls before a wait
+expires perform none. A poll at conversion completion can issue the read if
+command spacing permits. Even a zero-budget poll can return a terminal timeout.
 
 ## Synchronous Helpers
 
@@ -132,14 +133,14 @@ Rules that matter in practice:
   above. Reserve `INVALID_CONFIG` and `INVALID_PARAM` for checks that reject the
   callback before bus access; the driver intentionally excludes those codes
   from transport-health accounting.
-- Callbacks must not own or reconfigure bus pins, the reset pin, global bus
+- I2C transfer callbacks must not own or reconfigure bus pins, the reset pin, global bus
   timeouts, or any other bus-manager policy.
 
 ## Presence And Health
 
-- Only a NACK from a discovery probe means the device is genuinely absent. A
-  command or read NACK *after* a successful probe is a transfer failure, not a
-  disappearance.
+- `probe()` maps only `I2C_NACK_ADDR` to `DEVICE_NOT_FOUND`. The address did
+  not respond during that probe. Data NACKs and read-header NACKs do not
+  establish absence. A periodic Fetch Data read can NACK when no sample is ready.
 - `DriverState::READY` is local health and admission state. It is not proof of
   presence, and not proof that the application's data is good.
 - `hardwareStateValid()` is the separate question of whether the driver has
@@ -159,8 +160,8 @@ explains that the controller cannot tell which devices acknowledged a
 general call. If your application used a direct broadcast as proof of
 target state, drive `requestEnsureIdle()` to completion as in step 3 or
 require successful `recover()`.
-After broadcasting, recovery validates one addressed status response,
-including CRC and command/checksum diagnostics.
+When the recovery ladder uses a broadcast, it checks an addressed status
+response, including CRC and command/checksum diagnostics, before succeeding.
 
 ## Pinning
 

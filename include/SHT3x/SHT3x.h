@@ -265,14 +265,14 @@ public:
   /// Advance a pending cooperative job with a bounded I2C instruction budget.
   /// One command write or read-only measurement frame counts as one instruction.
   /// The current implementation deliberately uses at most one instruction per
-  /// call even when maxInstructions is larger; zero performs no I2C. Waiting
-  /// phases also perform no I2C.
+  /// call even when maxInstructions is larger. A zero budget or an unexpired
+  /// wait performs no I2C. A zero-budget poll can still report a timeout.
   /// @note Cancellation is observed only between pollJob() calls. An injected
   ///       transport callback is externally bounded but atomic from the
   ///       driver's perspective and cannot be interrupted by cancelJob().
   ///       A deadline is an admission boundary: a callback admitted before it
   ///       expires may complete after it, and its validated result is retained.
-  ///       A later poll starts no additional I2C and returns the timeout.
+  ///       If work remains at expiry, the next poll times out without I2C.
   /// @param nowMs Current timestamp from the Config::nowMs millisecond timebase.
   /// @param maxInstructions Maximum transport callbacks authorized for this poll.
   /// @param[out] result Active progress or exactly-once terminal provenance.
@@ -379,7 +379,7 @@ public:
   /// @note This calls the recovery ladder, sets a safe single-shot baseline,
   ///       then reapplies cached settings. The recovery ladder may stop after a
   ///       successful probe without issuing a sensor reset. A failure can leave
-  ///       hardware partially restored while the returned Status identifies the step.
+  ///       hardware partially restored. The first failing status is propagated.
   /// @return OK after cached settings are restored, or the failing recovery or
   ///         restore-step status.
   Status resetAndRestore();
@@ -544,7 +544,6 @@ public:
   uint32_t missedSamplesEstimate() const { return _missedSamples; }
 
   /// Get measurement result (float)
-  /// Returns MEASUREMENT_NOT_READY if not available
   /// Clears ready flag after successful read
   /// @param[out] out Converted temperature and relative-humidity sample.
   /// @return OK when a ready event was consumed, otherwise the current
@@ -617,7 +616,8 @@ public:
   ///       In OFFLINE state under LATCH_OFFLINE, readSettings() returns BUSY.
   ///       OBSERVE_ONLY records the state but still authorizes the attempt.
   /// @param[out] out Receives cached settings and the status-read result.
-  /// @return OK for a valid snapshot, or a precondition/admission error.
+  /// @return OK when the read succeeds or is skipped as described above,
+  ///         otherwise the precondition, admission, transport or CRC error.
   Status readSettings(SettingsSnapshot& out);
 
   // =========================================================================
@@ -670,10 +670,10 @@ public:
   /// Set measurement repeatability; active periodic mode is restarted and
   /// cached settings are updated only after the restart succeeds.
   /// @note ART uses a fixed command with no repeatability field, so an ART-mode
-  ///       change updates only the desired restore plan and does not touch I2C.
+  ///       change updates local configuration and the restore plan without I2C.
   /// @note If stopping an active periodic mode succeeds but the restart
-  ///       command fails, the sensor and driver are left in single-shot idle
-  ///       while cached settings still describe the last fully applied plan.
+  ///       command fails, the driver stays in single-shot mode and preserves the
+  ///       previous plan. An ambiguous transfer can leave sensor state uncertain.
   /// @param rep Requested repeatability.
   /// @return OK when applied, or a parameter/precondition/transport error.
   Status setRepeatability(Repeatability rep);
@@ -701,10 +701,10 @@ public:
   /// Set periodic rate; active periodic mode is restarted and cached settings
   /// are updated only after the restart succeeds.
   /// @note ART runs at its fixed vendor-defined cadence, so an ART-mode change
-  ///       updates only the desired restore plan and does not touch I2C.
+  ///       updates local configuration and the restore plan without I2C.
   /// @note If stopping an active periodic mode succeeds but the restart
-  ///       command fails, the sensor and driver are left in single-shot idle
-  ///       while cached settings still describe the last fully applied plan.
+  ///       command fails, the driver stays in single-shot mode and preserves the
+  ///       previous plan. An ambiguous transfer can leave sensor state uncertain.
   /// @param rate Requested periodic measurement rate.
   /// @return OK when applied, or a parameter/precondition/transport error.
   Status setPeriodicRate(PeriodicRate rate);
@@ -731,7 +731,7 @@ public:
 
   /// Stop periodic/ART mode (Break).
   /// @note Sends one Break command when active. After Break is accepted, local
-  ///       state is updated before the bounded 1 ms processing wait.
+  ///       state is updated before the bounded 2 ms wait (including clock quantization).
   /// @return OK when idle, or a precondition/transport error.
   Status stopPeriodic();
 
@@ -800,10 +800,8 @@ public:
 
   /// Soft reset the device.
   /// @note Sends one reset command and waits the bounded reset delay. Returns
-  ///       BUSY while periodic/ART is active. A pending single-shot conversion
-  ///       is not preserved; on reset success pending measurement/sample state
-  ///       is cleared, mode is set to SINGLE_SHOT, and the restore cache is not
-  ///       automatically rewritten.
+  ///       BUSY during a cooperative job or periodic/ART acquisition. Success
+  ///       clears sample state, sets SINGLE_SHOT and retains the restore plan.
   /// @return OK after the reset delay, or a precondition/transport error.
   Status softReset();
 

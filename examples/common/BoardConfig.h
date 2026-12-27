@@ -5,8 +5,7 @@
  * These are convenience defaults for reference designs only.
  * NOT part of the library API. Override for your hardware.
  *
- * @warning The library itself is board-agnostic. All pins are passed via Config.
- *          These defaults are provided for examples only.
+ * The example passes its pins to Wire. The driver receives transport callbacks.
  */
 
 #pragma once
@@ -16,14 +15,6 @@
 #include "common/I2cTransport.h"
 
 namespace board {
-
-// ====================================================================
-// EXAMPLE DEFAULTS - ESP32-S2 / ESP32-S3 REFERENCE HARDWARE
-// ====================================================================
-// These values are NOT library defaults. They are example-only values.
-// Override them for your board by creating your own BoardConfig.h or
-// passing explicit values to Config structs in your application.
-// ====================================================================
 
 /// @brief I2C SDA pin (data line). Example default for ESP32-S2/S3.
 static constexpr int I2C_SDA = 8;

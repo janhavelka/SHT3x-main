@@ -21,13 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Clarified heater use for plausibility checks, the historical timing guards
-  and the operator and target metadata needed for hardware evidence.
-- Clarified skipped status steps, transport health counters and recovery
-  timing budgets.
-- Described how to carry a sensor validation fix into each integration.
-- Unified author, copyright and contact metadata: THYMOS Solution s.r.o., Jan Havelka, info@thymos.cz.
-- Clarified agent ownership, one branch per promptset, and automatic commit/push of verified work chunks.
+- Updated the Arduino quick start to reuse the example adapter and report
+  failed requests and reads without leaving sampling stuck.
+- Clarified status and recovery behavior, callback budgets, hardware evidence
+  requirements and the native ESP-IDF build metadata needed for live HIL.
+- Updated author, copyright and contact details for THYMOS Solution s.r.o.
+  and Jan Havelka.
 
 ## [1.9.0] - 2026-09-12
 
@@ -65,10 +64,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `setMode()` now commits the desired restore mode even when the driver is
   already in the requested mode, so a later `resetAndRestore()` cannot restart an
   acquisition mode the caller explicitly turned off.
-- The Arduino example transport no longer saves and restores the global `Wire`
-  timeout around every transfer. That is per-instance state shared with every
-  other device on the bus, and the adapter already enforces the driver's
-  requested bound by measuring the transfer.
+- The Arduino example leaves the shared Wire timeout under bus-owner control.
+  It checks the configured timeout before starting a transfer and reports
+  overruns after the transfer returns.
 - The shared CLI now uses one timeout for every scheduled measurement job. The
   previous 500 ms deadline was shorter than the acquisition period at 0.5, 1 and
   2 mps, so repeated `periodic fetch`, `read` and `stress` commands timed out
@@ -552,9 +550,7 @@ notes did not correspond to separate published GitHub releases.
 - Wire 0-byte reads treated as ambiguous errors with guardrails
 - Combined write+read is rejected for SHT3x protocol reads (tIDLE enforced)
 - NaN/Inf alert-limit inputs are rejected
-
 - Read-header NACK never treated as not-ready unless transport supports it
-
 - Health tracking updated for general-call reset and bus activity
 - Periodic fetch no longer masks non-NACK errors as not-ready
 
