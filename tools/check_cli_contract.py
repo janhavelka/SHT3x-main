@@ -200,9 +200,15 @@ def main() -> int:
     for forbidden in ("deviceInstance.tick(", "deviceInstance.begin("):
         if forbidden in shared_text:
             fail(f"shared CLI retains owner-unsafe lifecycle call {forbidden!r}")
-    require_regex(shared_text, r"if \(cmd == \"recover\"\).*?scheduleEnsureIdle\(\"recover\", false\)", "shared CLI")
+    require_regex(shared_text, r"if \(cmd == \"recover\"\).*?scheduleEnsureIdle\(\"recover\"\)", "shared CLI")
+    require_regex(
+        shared_text,
+        r"scheduleEnsureIdle\(const char\* terminalLabel\).*?requestEnsureIdle\(request\).*?"
+        r"manualJobControl = false;\s*pendingJobType = SHT3x::JobType::ENSURE_IDLE;",
+        "shared CLI",
+    )
     require_regex(shared_text, r"if \(!ownerJobActive \|\| pendingRequestId == 0U\)\s*\{\s*output\.printf\(\"%s: none", "shared CLI")
-    require_regex(shared_text, r"validCommandArity\(parsed, knownCommand\).*?confirmationEffect\(parsed\).*?requireConfirmation\(cmd, parsed, effect\).*?if \(cmd == \"help\"", "shared CLI")
+    require_regex(shared_text, r"if \(!validCommandArity\(parsed\)\).*?confirmationEffect\(parsed\).*?requireConfirmation\(cmd, parsed, effect\).*?if \(cmd == \"help\"", "shared CLI")
     require_regex(shared_text, r"if \(cmd == \"settings\"\)\s*\{\s*printConfig\(true\)", "shared CLI")
     if shared_text.count("cancelPending()") != 2:
         fail("shared CLI may cancel an owner job only from explicit job cancel/cancel dispatch")

@@ -72,10 +72,11 @@ Override identity deliberately with `--expect-library-version`,
 values are retained in the run artifacts. A failed identity preflight stops the
 run before any optional destructive command.
 
-The runner accepts both `arduino` and `native-esp-idf`. It checks that the
-normalized target contains the requested board name and that the relevant
-framework versions are present. Compare the reported framework and versions
-with your intended build before accepting evidence.
+Pass `--board esp32s3` or `--board esp32s2` for the supplied builds. The runner
+checks that the normalized target contains this value. The default
+`unspecified` does not match these targets. It accepts both `arduino` and
+`native-esp-idf` and checks that the relevant version fields are present.
+Compare the reported framework and versions with your intended build.
 
 The PlatformIO build embeds the Git revision and tracked worktree status.
 The stock native ESP-IDF example reports `unknown` for both. It supports
@@ -180,6 +181,7 @@ start/fetch/stop paths, zero-transfer request/cancel/result evidence, and final
 | `--include-bus-wide-reset` | `greset arm` then `greset confirm` | Also needs `--include-destructive` and an isolated bus. Examples keep the general-call transport disabled, so `SKIP_UNSUPPORTED` is the honest outcome unless the application supplies a bus-wide transport. |
 | `--include-soak --soak-count N` | bounded stress and mixed-operation stress | Proves the configured count only. |
 | `--include-soak --soak-duration-s N` | firmware-side `i2c_soak N` measurement loop | Proves the configured duration only. |
+| `--benchmark-count N` | single-shot `stress N` and final health check | Use 1 to 100000 samples. The default of 0 omits this group. |
 | `--include-clock-stretch` | stretch-enabled read and serial/EIC | Unsupported or timeout behavior must be recorded explicitly. |
 | `--include-alert-write` | alert write/readback and cleanup | Does not prove physical ALERT pin transitions. |
 | `--include-heater` | brief heater enable/status/disable plus cleanup | Proves the command/status path, not self-heating performance. |

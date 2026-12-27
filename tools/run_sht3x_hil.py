@@ -265,7 +265,6 @@ def extra_periodic_commands() -> list[CommandSpec]:
 def benchmark_commands(count: int) -> list[CommandSpec]:
     if count <= 0:
         return []
-    count = max(1, count)
     return [
         CommandSpec(f"stress {count}", "Sample-rate benchmark using bounded single-shot stress.", group="benchmark", expected_any=STRESS_EXPECTED, validators=STRESS_VALIDATORS, timeout_s=max(90.0, float(count) * 3.0)),
         CommandSpec("drv", "Final health after benchmark.", group="benchmark", expected_any=("Driver Health",), validators=("driver_ready", "zero_failures")),
@@ -787,10 +786,6 @@ def recovery_spec_for(spec: CommandSpec) -> CommandSpec | None:
     elif command == "settings":
         expected_any = ("=== Config ===",)
         validators = ("driver_ready",)
-    elif command == "heater off":
-        expected_any = ("Status: OK",)
-    elif command == "alert disable confirm":
-        expected_any = ("Status: OK",)
     elif command == "greset disarm":
         expected_any = ("greset armed=0",)
     else:

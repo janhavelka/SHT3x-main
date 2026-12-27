@@ -7,7 +7,7 @@ Deterministic, framework-neutral C++17 I2C driver for SHT3x
 
 - **Injected I2C transport** - no Wire dependency in library code
 - **Framework-neutral core** - Arduino and ESP-IDF integration live behind callbacks/adapters
-- **CRC validation** - typed reads check each word, raw reads leave CRC to the caller
+- **CRC validation** - typed reads check each word. Callers validate `readCommand()` bytes.
 - **Alert mode support** - read/write limits, encode/decode helpers
 - **Periodic + ART modes** - 0.5/1/2/4/10 mps and ART
 - **Owner-safe jobs** - passive binding, one-transfer polling, deadlines, identity, and zero-I2C cancellation
@@ -373,13 +373,11 @@ An unbound driver or active job reports the rejection in `statusReadStatus`
 and leaves both mode fields at their defaults. Otherwise `finalMode` reports
 the local driver mode. Use the register only when `statusValid` is true.
 
-`readSettings()` remains non-disruptive. If it cannot read status, it sets
-`statusValid=false` and records the exact reason in
-`SettingsSnapshot::statusReadStatus`. That OK snapshot behavior covers active
-periodic/ART and any active cooperative job. Under
-`LATCH_OFFLINE`, OFFLINE is the exception: `readSettings()` returns `BUSY` and
-does not issue a bus transaction. Under `OBSERVE_ONLY`, health remains visible
-but never suppresses an owner-authorized attempt.
+`readSettings()` first collects cached settings. During periodic/ART acquisition
+or a cooperative job it skips the read and returns OK with `statusValid=false`
+and `statusReadStatus=BUSY`. The offline latch takes precedence and returns
+`BUSY` without I2C. If the read runs, its result is both the return value
+and `statusReadStatus`, including transport and CRC errors.
 
 `clearStatus()` is destructive for status flags 15, 11, 10, and 4. It is never
 called implicitly by `readStatus()`, `readStatusWithModeRestore()`, or
@@ -793,7 +791,8 @@ selected periodic rates, and ART. Optional groups are gated by
 `--include-destructive`, `--include-bus-wide-reset`, `--include-soak`,
 `--include-clock-stretch`, `--include-alert-write`, `--include-heater`,
 `--include-all-periodic-rates`, `--include-output-tests`, and
-`--include-fault-tests`.
+`--include-fault-tests`. Use `--benchmark-count N` to append a bounded
+single-shot stress run and a health check to a built-in plan.
 
 For duration-based soaks, `--include-soak --soak-duration-s <seconds>` uses the
 firmware-side `i2c_soak <seconds>` command. That keeps USB traffic low by

@@ -27,16 +27,8 @@ static constexpr const char* LOG_COLOR_GREEN = "\033[32m";
 static constexpr const char* LOG_COLOR_YELLOW = "\033[33m";
 static constexpr const char* LOG_COLOR_CYAN = "\033[36m";
 
-static const char* LOG_COLOR_RESULT(bool ok) {
+static const char* resultColor(bool ok) {
   return ok ? LOG_COLOR_GREEN : LOG_COLOR_RED;
-}
-
-static const char* LOG_COLOR_STATE(bool online, uint8_t failures) {
-  return online ? ((failures > 0U) ? LOG_COLOR_YELLOW : LOG_COLOR_GREEN) : LOG_COLOR_RED;
-}
-
-static const char* log_bool_str(bool value) {
-  return value ? "yes" : "no";
 }
 
 Platform platform;
@@ -173,10 +165,6 @@ bool tokenEquals(const ParsedArgs& args, size_t index, const char* value) {
          std::strcmp(args.values[index], value) == 0;
 }
 
-bool countIs(const ParsedArgs& args, size_t first, size_t second = 0U) {
-  return args.count == first || (second != 0U && args.count == second);
-}
-
 bool isOneOf(const char* value, const char* const* choices, size_t count) {
   if (value == nullptr) {
     return false;
@@ -189,8 +177,7 @@ bool isOneOf(const char* value, const char* const* choices, size_t count) {
   return false;
 }
 
-bool validCommandArity(const ParsedArgs& args, bool& knownCommand) {
-  knownCommand = true;
+bool validCommandArity(const ParsedArgs& args) {
   if (args.count == 0U) {
     return true;
   }
@@ -227,7 +214,7 @@ bool validCommandArity(const ParsedArgs& args, bool& knownCommand) {
       std::strcmp(command, "rate") == 0 || std::strcmp(command, "stretch") == 0 ||
       std::strcmp(command, "serial") == 0 || std::strcmp(command, "verbose") == 0 ||
       std::strcmp(command, "stress") == 0 || std::strcmp(command, "stress_mix") == 0) {
-    return countIs(args, 1U, 2U);
+    return args.count == 1U || args.count == 2U;
   }
   if (std::strcmp(command, "single") == 0 ||
       std::strcmp(command, "i2c_soak") == 0) return args.count == 2U;
@@ -250,7 +237,7 @@ bool validCommandArity(const ParsedArgs& args, bool& knownCommand) {
     if (tokenEquals(args, 1U, "on")) {
       return args.count == 2U || (args.count == 3U && tokenEquals(args, 2U, "confirm"));
     }
-    return countIs(args, 1U, 2U);
+    return args.count == 1U || args.count == 2U;
   }
   if (std::strcmp(command, "alert") == 0) {
     if (tokenEquals(args, 1U, "show")) return args.count == 2U;
@@ -279,7 +266,7 @@ bool validCommandArity(const ParsedArgs& args, bool& knownCommand) {
             tokenEquals(args, 1U, "confirm"));
   }
 
-  knownCommand = false;
+  // Dispatch reports unknown commands separately.
   return true;
 }
 
@@ -354,15 +341,12 @@ struct OutputProxy {
 
 struct StressStats {
   uint32_t startMs = 0;
-  uint32_t endMs = 0;
   uint32_t successBefore = 0;
   uint32_t failBefore = 0;
   int target = 0;
   int attempts = 0;
   int success = 0;
   uint32_t errors = 0;
-  bool hasFailure = false;
-  bool hasSample = false;
   float minTemp = 0.0f;
   float maxTemp = 0.0f;
   float minHumidity = 0.0f;
@@ -382,7 +366,6 @@ bool ownerJobActive = false;
 bool manualJobControl = false;
 SHT3x::JobType pendingJobType = SHT3x::JobType::NONE;
 const char* pendingTerminalLabel = "job";
-uint32_t pendingStartMs = 0;
 uint32_t pendingRequestId = 0;
 uint32_t nextRequestId = 1;
 bool lastJobValid = false;
@@ -461,7 +444,10 @@ const char* stateColor(SHT3x::DriverState st, bool online, uint8_t consecutiveFa
   if (st == SHT3x::DriverState::UNINIT) {
     return LOG_COLOR_RESET;
   }
-  return LOG_COLOR_STATE(online, consecutiveFailures);
+  if (!online) {
+    return LOG_COLOR_RED;
+  }
+  return consecutiveFailures > 0U ? LOG_COLOR_YELLOW : LOG_COLOR_GREEN;
 }
 
 const char* goodIfZeroColor(uint32_t value) {
@@ -582,7 +568,7 @@ void printBytes(const uint8_t* data, size_t len) {
 
 void printStatus(const SHT3x::Status& st) {
   output.printf("  Status: %s%s%s (code=%u, detail=%ld)\n",
-                LOG_COLOR_RESULT(st.ok()),
+                resultColor(st.ok()),
                 errToStr(st.code),
                 LOG_COLOR_RESET,
                 static_cast<unsigned>(st.code),
@@ -630,8 +616,6 @@ void printStatusRegisterLine(const char* label, const SHT3x::StatusRegister& reg
                 reg.writeCrcError ? 1 : 0);
 }
 
-const char* modeToStr(SHT3x::Mode mode);
-
 void printStatusRestoreSnapshot(const SHT3x::Status& result,
                                 const SHT3x::StatusReadSnapshot& snap) {
   output.println("status_restore:");
@@ -650,25 +634,17 @@ void printStatusRestoreSnapshot(const SHT3x::Status& result,
   }
 }
 
-template <typename DriverT>
 struct HealthSnapshot {
-  int state = 0;
-  bool online = false;
-  uint8_t consecutiveFailures = 0;
-  uint32_t totalFailures = 0;
-  uint32_t totalSuccess = 0;
-
-  void capture(const DriverT& driver) {
-    state = static_cast<int>(driver.state());
-    online = driver.isOnline();
-    consecutiveFailures = driver.consecutiveFailures();
-    totalFailures = driver.totalFailures();
-    totalSuccess = driver.totalSuccess();
-  }
+  SHT3x::DriverState state;
+  bool online;
+  uint8_t consecutiveFailures;
+  uint32_t totalFailures;
+  uint32_t totalSuccess;
 };
 
-const char* healthBoolColor(bool value) {
-  return value ? LOG_COLOR_GREEN : LOG_COLOR_RED;
+HealthSnapshot captureHealth(const SHT3x::SHT3x& driver) {
+  return {driver.state(), driver.isOnline(), driver.consecutiveFailures(),
+          driver.totalFailures(), driver.totalSuccess()};
 }
 
 const char* healthFailureColor(uint32_t failures) {
@@ -677,14 +653,8 @@ const char* healthFailureColor(uint32_t failures) {
   return LOG_COLOR_RED;
 }
 
-const char* healthSuccessColor(uint32_t successes) {
-  return (successes > 0U) ? LOG_COLOR_GREEN : LOG_COLOR_RESET;
-}
-
-template <typename DriverT>
-void printHealthView(const DriverT& driver) {
-  HealthSnapshot<DriverT> snap;
-  snap.capture(driver);
+void printHealthView(const SHT3x::SHT3x& driver) {
+  const HealthSnapshot snap = captureHealth(driver);
   const uint64_t total = static_cast<uint64_t>(snap.totalSuccess) + snap.totalFailures;
   const float pct = (total > 0U)
                         ? (100.0f * static_cast<float>(snap.totalSuccess) /
@@ -693,15 +663,15 @@ void printHealthView(const DriverT& driver) {
 
   output.printf("Health: state=%s%s%s online=%s%s%s consec=%s%u%s ok=%s%lu%s fail=%s%lu%s rate=%s%.1f%%%s\n",
                 healthFailureColor(static_cast<uint32_t>(snap.consecutiveFailures)),
-                stateToStr(static_cast<SHT3x::DriverState>(snap.state)),
+                stateToStr(snap.state),
                 LOG_COLOR_RESET,
-                healthBoolColor(snap.online),
+                resultColor(snap.online),
                 snap.online ? "true" : "false",
                 LOG_COLOR_RESET,
                 healthFailureColor(static_cast<uint32_t>(snap.consecutiveFailures)),
                 static_cast<unsigned>(snap.consecutiveFailures),
                 LOG_COLOR_RESET,
-                healthSuccessColor(snap.totalSuccess),
+                onOffColor(snap.totalSuccess > 0U),
                 static_cast<unsigned long>(snap.totalSuccess),
                 LOG_COLOR_RESET,
                 healthFailureColor(snap.totalFailures),
@@ -712,27 +682,25 @@ void printHealthView(const DriverT& driver) {
                 LOG_COLOR_RESET);
 }
 
-template <typename DriverT>
-void printHealthDiff(const HealthSnapshot<DriverT>& before,
-                     const HealthSnapshot<DriverT>& after) {
+void printHealthDiff(const HealthSnapshot& before, const HealthSnapshot& after) {
   bool changed = false;
 
   if (before.state != after.state) {
     output.printf("  State: %s%s%s -> %s%s%s\n",
                   healthFailureColor(static_cast<uint32_t>(before.consecutiveFailures)),
-                  stateToStr(static_cast<SHT3x::DriverState>(before.state)),
+                  stateToStr(before.state),
                   LOG_COLOR_RESET,
                   healthFailureColor(static_cast<uint32_t>(after.consecutiveFailures)),
-                  stateToStr(static_cast<SHT3x::DriverState>(after.state)),
+                  stateToStr(after.state),
                   LOG_COLOR_RESET);
     changed = true;
   }
   if (before.online != after.online) {
     output.printf("  Online: %s%s%s -> %s%s%s\n",
-                  healthBoolColor(before.online),
+                  resultColor(before.online),
                   before.online ? "true" : "false",
                   LOG_COLOR_RESET,
-                  healthBoolColor(after.online),
+                  resultColor(after.online),
                   after.online ? "true" : "false",
                   LOG_COLOR_RESET);
     changed = true;
@@ -768,6 +736,13 @@ void printHealthDiff(const HealthSnapshot<DriverT>& before,
   }
 }
 
+void printVerboseState() {
+  output.printf("  Verbose: %s%s%s\n",
+                onOffColor(verboseMode),
+                verboseMode ? "ON" : "OFF",
+                LOG_COLOR_RESET);
+}
+
 void printConfig(bool readSensorStatus = false) {
   SHT3x::SettingsSnapshot snap;
   SHT3x::Status st = readSensorStatus ? deviceInstance.readSettings(snap)
@@ -791,10 +766,7 @@ void printConfig(bool readSensorStatus = false) {
   output.printf("  Has sample: %s\n", snap.hasSample ? "true" : "false");
   output.printf("  Est. meas time: %lu ms\n",
                 static_cast<unsigned long>(deviceInstance.estimateMeasurementTimeMs()));
-  output.printf("  Verbose: %s%s%s\n",
-                onOffColor(verboseMode),
-                verboseMode ? "ON" : "OFF",
-                LOG_COLOR_RESET);
+  printVerboseState();
 }
 
 void printRuntimeStats() {
@@ -855,41 +827,28 @@ void printCompSample(const SHT3x::CompensatedSample& s) {
                 static_cast<unsigned long>(s.humidityPct_x100));
 }
 
-void printVerboseState() {
-  output.printf("  Verbose: %s%s%s\n",
-                onOffColor(verboseMode),
-                verboseMode ? "ON" : "OFF",
-                LOG_COLOR_RESET);
-}
-
 void resetStressStats(int target) {
   stressStats = StressStats{};
   stressStats.startMs = millis();
   stressStats.successBefore = deviceInstance.totalSuccess();
   stressStats.failBefore = deviceInstance.totalFailures();
   stressStats.target = target;
-  stressStats.minTemp = std::numeric_limits<float>::max();
-  stressStats.maxTemp = std::numeric_limits<float>::lowest();
-  stressStats.minHumidity = std::numeric_limits<float>::max();
-  stressStats.maxHumidity = std::numeric_limits<float>::lowest();
 }
 
 void noteStressError(const SHT3x::Status& st) {
   stressStats.errors++;
-  if (!stressStats.hasFailure) {
+  if (stressStats.errors == 1U) {
     stressStats.firstError = st;
-    stressStats.hasFailure = true;
   }
   stressStats.lastError = st;
 }
 
 void updateStressStats(const SHT3x::Measurement& m) {
-  if (!stressStats.hasSample) {
+  if (stressStats.success == 0) {
     stressStats.minTemp = m.temperatureC;
     stressStats.maxTemp = m.temperatureC;
     stressStats.minHumidity = m.humidityPct;
     stressStats.maxHumidity = m.humidityPct;
-    stressStats.hasSample = true;
   } else {
     if (m.temperatureC < stressStats.minTemp) stressStats.minTemp = m.temperatureC;
     if (m.temperatureC > stressStats.maxTemp) stressStats.maxTemp = m.temperatureC;
@@ -903,10 +862,9 @@ void updateStressStats(const SHT3x::Measurement& m) {
 }
 
 void finishStressStats() {
-  stressStats.endMs = millis();
+  const uint32_t durationMs = millis() - stressStats.startMs;
   const uint32_t successDelta = deviceInstance.totalSuccess() - stressStats.successBefore;
   const uint32_t failDelta = deviceInstance.totalFailures() - stressStats.failBefore;
-  const uint32_t durationMs = stressStats.endMs - stressStats.startMs;
   const float successPct =
       (stressStats.attempts > 0)
           ? (100.0f * static_cast<float>(stressStats.success) /
@@ -967,7 +925,7 @@ void finishStressStats() {
     output.println("  No valid samples");
   }
 
-  if (stressStats.hasFailure) {
+  if (stressStats.errors > 0U) {
     output.println("  First failure:");
     printStatus(stressStats.firstError);
     if (stressStats.errors > 1U) {
@@ -1134,14 +1092,12 @@ SHT3x::Status readTerminalMeasurementMilli(const SHT3x::PollJobResult& result,
   return deviceInstance.getMeasurementMilli(out);
 }
 
-SHT3x::Status performMeasurementMilliBlocking(SHT3x::MeasurementMilli& out,
-                                               uint32_t timeoutMs =
-                                                   MANUAL_JOB_TIMEOUT_MS) {
+SHT3x::Status performMeasurementMilliBlocking(SHT3x::MeasurementMilli& out) {
   const uint32_t startMs = millis();
   const uint32_t requestId = allocateRequestId();
   SHT3x::JobRequest request;
   request.requestId = requestId;
-  request.deadlineMs = startMs + timeoutMs;
+  request.deadlineMs = startMs + MANUAL_JOB_TIMEOUT_MS;
   request.hasDeadline = true;
 
   SHT3x::Status st = deviceInstance.requestMeasurement(request);
@@ -1162,7 +1118,7 @@ SHT3x::Status performMeasurementMilliBlocking(SHT3x::MeasurementMilli& out,
     if (st.code != SHT3x::Err::IN_PROGRESS) {
       return st;
     }
-    if ((nowMs - startMs) >= timeoutMs) {
+    if ((nowMs - startMs) >= MANUAL_JOB_TIMEOUT_MS) {
       SHT3x::PollJobResult cancelled;
       const SHT3x::Status cancelStatus =
           deviceInstance.cancelJob(SHT3x::CancelReason::DEADLINE_EXPIRED,
@@ -1180,11 +1136,9 @@ SHT3x::Status performMeasurementMilliBlocking(SHT3x::MeasurementMilli& out,
   }
 }
 
-SHT3x::Status performMeasurementBlocking(
-    SHT3x::Measurement& out,
-    uint32_t timeoutMs = MANUAL_JOB_TIMEOUT_MS) {
+SHT3x::Status performMeasurementBlocking(SHT3x::Measurement& out) {
   SHT3x::MeasurementMilli milli;
-  const SHT3x::Status st = performMeasurementMilliBlocking(milli, timeoutMs);
+  const SHT3x::Status st = performMeasurementMilliBlocking(milli);
   if (!st.ok()) {
     return st;
   }
@@ -1193,14 +1147,13 @@ SHT3x::Status performMeasurementBlocking(
   return SHT3x::Status::Ok();
 }
 
-SHT3x::Status performNoStretchMeasurementBlocking(SHT3x::Measurement& out,
-                                                  uint32_t timeoutMs = MANUAL_JOB_TIMEOUT_MS) {
+SHT3x::Status performNoStretchMeasurementBlocking(SHT3x::Measurement& out) {
   SHT3x::Status st =
       deviceInstance.setClockStretching(SHT3x::ClockStretching::STRETCH_DISABLED);
   if (!st.ok()) {
     return st;
   }
-  return performMeasurementBlocking(out, timeoutMs);
+  return performMeasurementBlocking(out);
 }
 
 void runStress(int count) {
@@ -1238,7 +1191,6 @@ void runI2cSoak(uint32_t durationS) {
   const uint32_t durationMs = durationS * 1000UL;
   uint32_t okCount = 0;
   uint32_t failCount = 0;
-  bool hasSample = false;
   float minTemp = 0.0f;
   float maxTemp = 0.0f;
   float minHumidity = 0.0f;
@@ -1268,12 +1220,11 @@ void runI2cSoak(uint32_t durationS) {
     const SHT3x::Status st = performMeasurementBlocking(measurement);
     if (st.ok()) {
       okCount++;
-      if (!hasSample) {
+      if (okCount == 1U) {
         minTemp = measurement.temperatureC;
         maxTemp = measurement.temperatureC;
         minHumidity = measurement.humidityPct;
         maxHumidity = measurement.humidityPct;
-        hasSample = true;
       } else {
         if (measurement.temperatureC < minTemp) minTemp = measurement.temperatureC;
         if (measurement.temperatureC > maxTemp) maxTemp = measurement.temperatureC;
@@ -1306,10 +1257,10 @@ void runI2cSoak(uint32_t durationS) {
   output.printf(
       "i2c_soak: temp_min=%.2f temp_max=%.2f humidity_min=%.2f "
       "humidity_max=%.2f\n",
-      static_cast<double>(hasSample ? minTemp : 0.0f),
-      static_cast<double>(hasSample ? maxTemp : 0.0f),
-      static_cast<double>(hasSample ? minHumidity : 0.0f),
-      static_cast<double>(hasSample ? maxHumidity : 0.0f));
+      static_cast<double>(minTemp),
+      static_cast<double>(maxTemp),
+      static_cast<double>(minHumidity),
+      static_cast<double>(maxHumidity));
   output.printf(
       "i2c_soak: health_ok_delta=%lu health_fail_delta=%lu "
       "transport_ok_delta=%lu transport_fail_delta=%lu\n",
@@ -1347,14 +1298,10 @@ void runStressMix(int count) {
   if (rejectActiveOwnerJob("stress_mix")) {
     return;
   }
-  HealthSnapshot<SHT3x::SHT3x> healthBefore;
-  healthBefore.capture(deviceInstance);
-  const uint32_t succBefore = deviceInstance.totalSuccess();
-  const uint32_t failBefore = deviceInstance.totalFailures();
+  const HealthSnapshot healthBefore = captureHealth(deviceInstance);
   const uint32_t startMs = millis();
   uint32_t okTotal = 0;
   uint32_t failTotal = 0;
-  bool hasFailure = false;
   SHT3x::Status firstFailure = SHT3x::Status::Ok();
   SHT3x::Status lastFailure = SHT3x::Status::Ok();
 
@@ -1405,9 +1352,8 @@ void runStressMix(int count) {
     } else {
       stats[op].fail++;
       failTotal++;
-      if (!hasFailure) {
+      if (failTotal == 1U) {
         firstFailure = st;
-        hasFailure = true;
       }
       lastFailure = st;
       if (verboseMode) {
@@ -1421,8 +1367,7 @@ void runStressMix(int count) {
   }
 
   const uint32_t elapsed = millis() - startMs;
-  HealthSnapshot<SHT3x::SHT3x> healthAfter;
-  healthAfter.capture(deviceInstance);
+  const HealthSnapshot healthAfter = captureHealth(deviceInstance);
 
   (void)deviceInstance.setClockStretching(SHT3x::ClockStretching::STRETCH_DISABLED);
   output.printf("stress_mix: ok=%lu fail=%lu duration_ms=%lu\n",
@@ -1469,8 +1414,8 @@ void runStressMix(int count) {
                   static_cast<double>(opPct),
                   LOG_COLOR_RESET);
   }
-  const uint32_t successDelta = deviceInstance.totalSuccess() - succBefore;
-  const uint32_t failDelta = deviceInstance.totalFailures() - failBefore;
+  const uint32_t successDelta = healthAfter.totalSuccess - healthBefore.totalSuccess;
+  const uint32_t failDelta = healthAfter.totalFailures - healthBefore.totalFailures;
   output.printf("  Health delta: %ssuccess +%lu%s, %sfailures +%lu%s\n",
                 goodIfNonZeroColor(successDelta),
                 static_cast<unsigned long>(successDelta),
@@ -1480,7 +1425,7 @@ void runStressMix(int count) {
                 LOG_COLOR_RESET);
   output.println("  Health changes:");
   printHealthDiff(healthBefore, healthAfter);
-  if (hasFailure) {
+  if (failTotal > 0U) {
     output.println("  First failure:");
     printStatus(firstFailure);
     if (failTotal > 1U) {
@@ -1501,7 +1446,7 @@ void runSelfTest() {
   auto report = [&](const char* name, SelftestOutcome outcome, const char* note) {
     const bool ok = (outcome == SelftestOutcome::PASS);
     const bool skip = (outcome == SelftestOutcome::SKIP);
-    const char* color = skip ? LOG_COLOR_YELLOW : LOG_COLOR_RESULT(ok);
+    const char* color = skip ? LOG_COLOR_YELLOW : resultColor(ok);
     const char* tag = skip ? "SKIP" : (ok ? "PASS" : "FAIL");
     output.printf("  [%s%s%s] %s", color, tag, LOG_COLOR_RESET, name);
     if (note && note[0]) {
@@ -1628,18 +1573,16 @@ SHT3x::Status scheduleMeasurement(bool manual = false) {
     ownerJobActive = true;
     manualJobControl = manual;
     pendingJobType = SHT3x::JobType::MEASUREMENT;
-    pendingStartMs = startMs;
     pendingRequestId = requestId;
     output.printf("request: IN_PROGRESS request=%lu deadline_ms=%lu scheduled_ms=%lu\n",
                   static_cast<unsigned long>(pendingRequestId),
                   static_cast<unsigned long>(request.deadlineMs),
-                  static_cast<unsigned long>(pendingStartMs));
+                  static_cast<unsigned long>(startMs));
   }
   return st;
 }
 
-SHT3x::Status scheduleEnsureIdle(const char* terminalLabel,
-                                 bool manual = false) {
+SHT3x::Status scheduleEnsureIdle(const char* terminalLabel) {
   if (ownerJobActive) {
     return SHT3x::Status::Error(SHT3x::Err::BUSY, "CLI owner job already active");
   }
@@ -1652,15 +1595,14 @@ SHT3x::Status scheduleEnsureIdle(const char* terminalLabel,
   const SHT3x::Status st = deviceInstance.requestEnsureIdle(request);
   if (st.code == SHT3x::Err::IN_PROGRESS) {
     ownerJobActive = true;
-    manualJobControl = manual;
+    manualJobControl = false;
     pendingJobType = SHT3x::JobType::ENSURE_IDLE;
-    pendingTerminalLabel = terminalLabel != nullptr ? terminalLabel : "ensure_idle";
-    pendingStartMs = startMs;
+    pendingTerminalLabel = terminalLabel;
     pendingRequestId = requestId;
     output.printf("ensure_idle: IN_PROGRESS request=%lu deadline_ms=%lu scheduled_ms=%lu\n",
                   static_cast<unsigned long>(pendingRequestId),
                   static_cast<unsigned long>(request.deadlineMs),
-                  static_cast<unsigned long>(pendingStartMs));
+                  static_cast<unsigned long>(startMs));
   }
   return st;
 }
@@ -1941,10 +1883,12 @@ void pollJobCommand(uint8_t budget, const char* label) {
   printJobResult(label, st, result);
 }
 
-TransferStats transferStatsSnapshot() {
-  return platform.getTransferStats != nullptr
-             ? platform.getTransferStats(platform.user)
-             : TransferStats{};
+uint32_t totalCallbacks(const TransferStats& stats) {
+  constexpr uint32_t MAX_COUNT = std::numeric_limits<uint32_t>::max();
+  if (MAX_COUNT - stats.readCallbacks < stats.writeCallbacks) {
+    return MAX_COUNT;
+  }
+  return stats.readCallbacks + stats.writeCallbacks;
 }
 
 void printTransferStats() {
@@ -1952,11 +1896,8 @@ void printTransferStats() {
     logWarn("Transfer counters are not available");
     return;
   }
-  const TransferStats stats = transferStatsSnapshot();
-  const uint32_t total =
-      (std::numeric_limits<uint32_t>::max() - stats.readCallbacks < stats.writeCallbacks)
-          ? std::numeric_limits<uint32_t>::max()
-          : stats.readCallbacks + stats.writeCallbacks;
+  const TransferStats stats = platform.getTransferStats(platform.user);
+  const uint32_t total = totalCallbacks(stats);
   output.printf("xfer_stats: read=%lu write=%lu total=%lu ok=%lu fail=%lu tx_bytes=%lu rx_bytes=%lu\n",
                 static_cast<unsigned long>(stats.readCallbacks),
                 static_cast<unsigned long>(stats.writeCallbacks),
@@ -1973,11 +1914,8 @@ void assertTransferStats(uint32_t expectedRead, uint32_t expectedWrite,
     logWarn("Transfer counters are not available");
     return;
   }
-  const TransferStats stats = transferStatsSnapshot();
-  const uint32_t total =
-      (std::numeric_limits<uint32_t>::max() - stats.readCallbacks < stats.writeCallbacks)
-          ? std::numeric_limits<uint32_t>::max()
-          : stats.readCallbacks + stats.writeCallbacks;
+  const TransferStats stats = platform.getTransferStats(platform.user);
+  const uint32_t total = totalCallbacks(stats);
   const bool passed = stats.readCallbacks == expectedRead &&
                       stats.writeCallbacks == expectedWrite && total == expectedTotal;
   output.printf("xfer_assert: %s expected_read=%lu actual_read=%lu expected_write=%lu actual_write=%lu expected_total=%lu actual_total=%lu\n",
@@ -2011,8 +1949,7 @@ void printHelpItem(const char* command, const char* description) {
 }
 }  // namespace cli
 
-void processCommandString(const CliString& cmdLine) {
-  CliString cmd = cmdLine;
+void processCommandString(CliString cmd) {
   cmd.trim();
   if (cmd.length() == 0U) {
     return;
@@ -2030,8 +1967,7 @@ void processCommandString(const CliString& cmdLine) {
     logWarn("Too many arguments (maximum %u)", static_cast<unsigned>(MAX_CLI_ARGS));
     return;
   }
-  bool knownCommand = false;
-  if (!validCommandArity(parsed, knownCommand)) {
+  if (!validCommandArity(parsed)) {
     logWarn("Invalid command arity: %s", cmd.c_str());
     logWarn("Use 'help' for the exact command synopsis");
     return;
@@ -2817,19 +2753,17 @@ void processCommandString(const CliString& cmdLine) {
 
   if (cmd == "probe") {
     logInfo("Probing device (no health tracking)...");
-    HealthSnapshot<SHT3x::SHT3x> before;
-    before.capture(deviceInstance);
+    const HealthSnapshot before = captureHealth(deviceInstance);
     SHT3x::Status st = deviceInstance.probe();
     printStatus(st);
-    HealthSnapshot<SHT3x::SHT3x> after;
-    after.capture(deviceInstance);
+    const HealthSnapshot after = captureHealth(deviceInstance);
     output.println("  Health changes:");
     printHealthDiff(before, after);
     return;
   }
 
   if (cmd == "recover") {
-    const SHT3x::Status st = scheduleEnsureIdle("recover", false);
+    const SHT3x::Status st = scheduleEnsureIdle("recover");
     printLabeledStatus("recover", st);
     return;
   }
@@ -2919,7 +2853,7 @@ SHT3x::Status beginOwnerSafe() {
                                 "Active owner job must be cancelled explicitly");
   }
   const SHT3x::Status bindStatus = deviceInstance.bind(configInstance);
-  return bindStatus.ok() ? scheduleEnsureIdle("begin", false) : bindStatus;
+  return bindStatus.ok() ? scheduleEnsureIdle("begin") : bindStatus;
 }
 
 void setPlatform(const Platform& nextPlatform) {
@@ -3063,7 +2997,7 @@ void printDriverHealth() {
                 LOG_COLOR_RESET);
   output.printf("  Online: %s%s%s\n",
                 online ? LOG_COLOR_GREEN : LOG_COLOR_RED,
-                log_bool_str(online),
+                online ? "yes" : "no",
                 LOG_COLOR_RESET);
   output.printf("  Consecutive failures: %s%u%s\n",
                 goodIfZeroColor(deviceInstance.consecutiveFailures()),
